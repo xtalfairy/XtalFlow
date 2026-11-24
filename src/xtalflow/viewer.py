@@ -68,11 +68,14 @@ from xtalflow.application import (
     ReviewPersistenceError,
     TargetValidationIssue,
     WellCalibrationService,
+    detect_boundaries,
 )
+from xtalflow.application.calibration_service import DetectedBoundary
 from xtalflow import APP_TITLE, APP_WINDOW_TITLE
 from xtalflow.domain import (
     PLATE_FORMATS,
     CalibrationMethod,
+    CrystalImage,
     ImageCalibration,
     ImageFilter,
     PlateFormat,
@@ -254,6 +257,15 @@ class ViewerWindow(QMainWindow):
         self._crystal_scored_set: str | None = None
         self._crystal_failed_set: str | None = None
         self._crystal_scoring_text = ""
+        # One detector and one service per lens for the open plate, rather
+        # than a new one at every image: the service remembers what it has
+        # detected and what it has refused, and a new one at each step
+        # remembered neither.
+        self.well_detector = OpenCVWellDetector()
+        self._calibration_services: dict[float, WellCalibrationService] = {}
+        self._calibration_prefetch_busy = False
+        self._calibration_prefetch_stop = False
+        self._calibration_prefetch_timer: QTimer | None = None
         self._share_check_busy = False
         self._share_reader = ShareReader()
         self._share_worker: threading.Thread | None = None
@@ -1370,6 +1382,7 @@ class ViewerWindow(QMainWindow):
         self._adopt_active_review()
         self._sync_project_widgets()
         self._start_crystal_scoring_when_free()
+        self._prefetch_calibrations_when_free()
 
     def _open_project_and_show(self, project_id: str) -> bool:
         """Open a workspace and show it; False when its images cannot be read."""
@@ -1390,6 +1403,10 @@ class ViewerWindow(QMainWindow):
         self._crystal_scores = {}
         self._crystal_scoring_text = ""
         self._crystal_failed_set = None
+        # The services write through the store of one image set, so they go
+        # with it, and so does any detection still running for it.
+        self._calibration_prefetch_stop = True
+        self._calibration_services = {}
         if self.controller is None:
             self.calibration_service = None
             self.current_calibration = None
@@ -2130,10 +2147,8 @@ class ViewerWindow(QMainWindow):
             self._current_well_address = address
             self.well_input.setText(address)
             lens = plate_format.lens_for(image.drop_number)
-            self.calibration_service = WellCalibrationService(
-                OpenCVWellDetector(),
-                lens.physical_diameter_mm,
-                self.controller.store,
+            self.calibration_service = self._calibration_service_for(
+                lens.physical_diameter_mm
             )
             self._load_current_calibration()
             image_label = f"Plate {image.plate_code} · {address}"
@@ -2265,6 +2280,24 @@ class ViewerWindow(QMainWindow):
                     self._set_save_status("saved")
                 except ReviewPersistenceError as error:
                     self._show_persistence_error(error)
+
+    def _calibration_service_for(self, diameter_mm: float) -> WellCalibrationService:
+        """The open plate's service for one lens, made once and kept.
+
+        It holds what has been detected and what detection refused, and both
+        are about the image rather than the moment, so they are worth keeping
+        for as long as the plate is open. They are dropped with the plate:
+        the store they write through belongs to one image set.
+        """
+        service = self._calibration_services.get(diameter_mm)
+        if service is None:
+            service = WellCalibrationService(
+                self.well_detector,
+                diameter_mm,
+                self.controller.store if self.controller is not None else None,
+            )
+            self._calibration_services[diameter_mm] = service
+        return service
 
     def _load_current_calibration(self, force_detection: bool = False) -> None:
         if self.controller is None or self.calibration_service is None:
@@ -2559,6 +2592,139 @@ class ViewerWindow(QMainWindow):
             self._apply_crystal_order()
         self._score_open_plate()
 
+    def _prefetch_calibrations_when_free(self) -> None:
+        """Begin detecting ahead once the last plate's worker has let go."""
+        if self._calibration_prefetch_busy:
+            QTimer.singleShot(250, self._prefetch_calibrations_when_free)
+            return
+        self._prefetch_calibrations()
+
+    def _prefetch_calibrations(self) -> None:
+        """Detect the wells the walk is coming to, off the thread that draws.
+
+        Detection cost about a tenth of a second an image on the workstation
+        and more over the share, and it was paid on the way to showing one:
+        every step through a plate stopped for it, and a well whose circle
+        could not be found paid it again at every visit. What it finds is
+        about the image rather than the moment, so it is worked out ahead in
+        the order the walk will take and kept where the display already looks
+        for it. By the time the view moves, there is nothing to wait for.
+
+        Nothing here asks a question and nothing is announced. A share that
+        goes away part way through leaves wells undetected, which is the
+        state this plate was in before any of this existed: they are detected
+        on arrival, as they always were.
+        """
+        if self.controller is None or self._calibration_prefetch_busy:
+            return
+        plate_format = self._active_plate_format()
+        image_set = self.project_controller.active_image_set
+        if plate_format is None or image_set is None:
+            return
+        try:
+            images = self._images_wanting_a_boundary(plate_format)
+        except ReviewPersistenceError as error:
+            operations_log.problem("well-prefetch-refused", reason=str(error))
+            return
+        if not images:
+            return
+        image_set_id = image_set.id
+        detector = self.well_detector
+        results: list[DetectedBoundary] = []
+
+        def work() -> None:
+            detect_boundaries(
+                detector,
+                images,
+                results.append,
+                lambda: self._calibration_prefetch_stop,
+            )
+
+        self._calibration_prefetch_busy = True
+        self._calibration_prefetch_stop = False
+        worker = threading.Thread(target=work, name="xtalflow-wells", daemon=True)
+        poll = QTimer(self)
+        poll.setInterval(200)
+        poll.timeout.connect(
+            lambda: self._take_prefetched_calibrations(
+                poll, results, worker.is_alive(), image_set_id, plate_format
+            )
+        )
+        self._calibration_prefetch_timer = poll
+        operations_log.event(
+            "well-prefetch-started", image_set=image_set_id, images=len(images)
+        )
+        try:
+            worker.start()
+        except RuntimeError as error:
+            # Same as scoring: the flag is what says a run is underway, so
+            # leaving it raised would mean no plate is ever detected ahead
+            # again. The walk still detects on arrival.
+            poll.deleteLater()
+            self._calibration_prefetch_busy = False
+            operations_log.problem("well-prefetch-refused", reason=str(error))
+            return
+        poll.start()
+
+    def _images_wanting_a_boundary(
+        self, plate_format: PlateFormat
+    ) -> tuple[CrystalImage, ...]:
+        """The plate's images with no boundary and no refusal, in walk order.
+
+        In walk order because the first wells detected should be the first
+        ones reached, whatever order the walk is in.
+        """
+        if self.controller is None:
+            return ()
+        wanted: list[CrystalImage] = []
+        for index in self.controller.walk_order:
+            image = self.controller.plate.images[index]
+            lens = plate_format.lens_for(image.drop_number)
+            service = self._calibration_service_for(lens.physical_diameter_mm)
+            if service.held(image) is None and service.refusal_for(image) is None:
+                wanted.append(image)
+        return tuple(wanted)
+
+    def _take_prefetched_calibrations(
+        self,
+        poll: QTimer,
+        results: list[DetectedBoundary],
+        still_working: bool,
+        image_set_id: str,
+        plate_format: PlateFormat,
+    ) -> None:
+        """Keep what the worker has found so far, on this thread."""
+        active = self.project_controller.active_image_set
+        if active is None or active.id != image_set_id:
+            # The plate changed under the run, and what it found belongs to
+            # the store of the plate that left.
+            poll.stop()
+            self._calibration_prefetch_stop = True
+            self._calibration_prefetch_busy = False
+            return
+        while results:
+            found = results.pop(0)
+            lens = plate_format.lens_for(found.image.drop_number)
+            service = self._calibration_service_for(lens.physical_diameter_mm)
+            if found.boundary is not None:
+                try:
+                    service.record(found.image, found.boundary)
+                except ReviewPersistenceError as error:
+                    # Keeping them is the whole point, so stop rather than
+                    # detect a plate's worth with nowhere to put it.
+                    self._calibration_prefetch_stop = True
+                    operations_log.problem(
+                        "well-prefetch-not-kept", reason=str(error)
+                    )
+                    break
+            elif found.about_the_image:
+                service.refuse(found.image.image_key, found.refusal)
+        if still_working and not self._calibration_prefetch_stop:
+            return
+        poll.stop()
+        self._calibration_prefetch_busy = False
+        operations_log.event("well-prefetch-finished", image_set=image_set_id)
+
     def _apply_crystal_order(self) -> None:
         """Put the walk in the order the checkbox asks for, without moving."""
         if self.controller is None:
@@ -2572,6 +2738,10 @@ class ViewerWindow(QMainWindow):
             self.controller.set_walk_order(None)
         self._update_review_summary()
         self._refresh_plate_map()
+        # The walk is in a different order, so what is worth detecting first
+        # has changed. Nothing is detected twice: what is already found is
+        # in the store this reads.
+        self._prefetch_calibrations_when_free()
 
     def _share_pressed(self, key: str) -> None:
         """Say what the last reading found, then look again."""
@@ -3015,6 +3185,9 @@ class ViewerWindow(QMainWindow):
         # and keeps the part of the plate that was scored. The timer is this
         # window's child, so it dies with it either way.
         self._crystal_stop_scoring = True
+        # The same for detecting wells ahead of the walk: told to stop, it
+        # stops before the next image rather than at the end of the plate.
+        self._calibration_prefetch_stop = True
         for editor in tuple(self.experiments._editors.values()):
             self.experiments._leave_experiment(editor)
         while self.controller is not None:

@@ -1,7 +1,10 @@
 from .calibration_service import (
     CalibrationDetectionError,
+    CalibrationImageUnreadable,
+    DetectedBoundary,
     WellCalibrationService,
     circle_from_three_points,
+    detect_boundaries,
 )
 from .project_controller import (
     ProjectController,
@@ -15,6 +18,8 @@ from .review_port import ReviewPersistenceError, ReviewStorePort
 
 __all__ = [
     "CalibrationDetectionError",
+    "CalibrationImageUnreadable",
+    "DetectedBoundary",
     "ProjectController",
     "ProjectReviewStatistics",
     "ProjectTargetSummary",
@@ -25,4 +30,5 @@ __all__ = [
     "ReviewStorePort",
     "WellCalibrationService",
     "circle_from_three_points",
+    "detect_boundaries",
 ]

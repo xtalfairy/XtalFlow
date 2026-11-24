@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from math import hypot
 from typing import Protocol
@@ -15,6 +16,16 @@ from xtalflow.domain import (
 
 class CalibrationDetectionError(RuntimeError):
     """A trustworthy well boundary could not be detected."""
+
+
+class CalibrationImageUnreadable(CalibrationDetectionError):
+    """The image itself could not be read, so nothing was decided about it.
+
+    Apart from the base class because the two must not be remembered alike:
+    "no circle here" is an answer about the image and the same every time,
+    while "the file could not be read" is the share's answer at one moment,
+    and every share here is unmounted by a reboot and mounted again by hand.
+    """
 
 
 class WellDetectorPort(Protocol):
@@ -40,20 +51,39 @@ class WellCalibrationService:
         self.physical_diameter_mm = physical_diameter_mm
         self.store = store
         self._cache: dict[str, ImageCalibration] = {}
+        # Why detection refused an image, against its key. Detection costs
+        # about a tenth of a second and says the same thing every time about
+        # the same file, so a well whose circle cannot be found used to pay
+        # that again at every single visit. Kept in memory only, and never
+        # for an unreadable file: see CalibrationImageUnreadable.
+        self._refusals: dict[str, str] = {}
 
     def calibration_for(
         self, image: CrystalImage, force_detection: bool = False
     ) -> ImageCalibration:
         if not force_detection:
-            cached = self._cache.get(image.image_key)
-            if cached is not None and self._diameter_matches(cached):
-                return cached
-            if self.store is not None:
-                stored = self.store.load_calibration(image.image_key)
-                if stored is not None and self._diameter_matches(stored):
-                    self._cache[image.image_key] = stored
-                    return stored
-        boundary = self.detector.detect(image)
+            held = self.held(image)
+            if held is not None:
+                return held
+            refused = self.refusal_for(image)
+            if refused is not None:
+                raise CalibrationDetectionError(refused)
+        try:
+            boundary = self.detector.detect(image)
+        except CalibrationImageUnreadable:
+            raise
+        except CalibrationDetectionError as error:
+            self.refuse(image.image_key, str(error))
+            raise
+        return self.record(image, boundary)
+
+    def record(self, image: CrystalImage, boundary: WellBoundary) -> ImageCalibration:
+        """Keep a boundary, whoever detected it and whenever.
+
+        Detection does not have to happen on the way to showing an image: it
+        is the same answer whenever it is asked for, so it can be done ahead
+        of the walk and handed here.
+        """
         calibration = ImageCalibration(
             image.image_key,
             boundary.center_x_px,
@@ -68,6 +98,26 @@ class WellCalibrationService:
         )
         self.save(calibration)
         return calibration
+
+    def refuse(self, image_key: str, reason: str) -> None:
+        """Remember that detection refused this image, so it is not asked again."""
+        self._refusals[image_key] = reason
+
+    def held(self, image: CrystalImage) -> ImageCalibration | None:
+        """The boundary already known for this image, without detecting one."""
+        cached = self._cache.get(image.image_key)
+        if cached is not None and self._diameter_matches(cached):
+            return cached
+        if self.store is not None:
+            stored = self.store.load_calibration(image.image_key)
+            if stored is not None and self._diameter_matches(stored):
+                self._cache[image.image_key] = stored
+                return stored
+        return None
+
+    def refusal_for(self, image: CrystalImage) -> str | None:
+        """Why detection refused this image before, if it did."""
+        return self._refusals.get(image.image_key)
 
     def _diameter_matches(self, calibration: ImageCalibration) -> bool:
         return abs(calibration.physical_diameter_mm - self.physical_diameter_mm) < 1e-9
@@ -97,6 +147,8 @@ class WellCalibrationService:
         if self.store is not None:
             self.store.save_calibration(calibration)
         self._cache[calibration.image_key] = calibration
+        # A boundary is an answer where there was none, whoever drew it.
+        self._refusals.pop(calibration.image_key, None)
 
     def confirm(self, calibration: ImageCalibration) -> ImageCalibration:
         confirmed = replace(
@@ -124,3 +176,40 @@ def circle_from_three_points(
     ) / determinant
     radius = hypot(x1 - center_x, y1 - center_y)
     return center_x, center_y, radius
+
+
+@dataclass(frozen=True)
+class DetectedBoundary:
+    """What detection made of one image: a boundary, or why there is none."""
+
+    image: CrystalImage
+    boundary: WellBoundary | None
+    refusal: str = ""
+    # False when the file could not be read, which says nothing about the
+    # image and must not be remembered as a refusal.
+    about_the_image: bool = True
+
+
+def detect_boundaries(
+    detector: WellDetectorPort,
+    images: Sequence[CrystalImage],
+    report: Callable[[DetectedBoundary], None],
+    should_stop: Callable[[], bool] = lambda: False,
+) -> None:
+    """Detect each image in turn, reporting every one as it is finished.
+
+    Written to be run off the thread that draws, so ``report`` is called from
+    wherever this is: it is given something that can take a value from
+    another thread, and never a window or a database. It asks ``should_stop``
+    before each image rather than after, so that a plate which has been
+    closed costs nothing more.
+    """
+    for image in images:
+        if should_stop():
+            return
+        try:
+            report(DetectedBoundary(image, detector.detect(image)))
+        except CalibrationImageUnreadable as error:
+            report(DetectedBoundary(image, None, str(error), False))
+        except CalibrationDetectionError as error:
+            report(DetectedBoundary(image, None, str(error)))

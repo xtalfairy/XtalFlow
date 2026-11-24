@@ -36,6 +36,7 @@ from xtalflow.domain import (
     SWISSCI_MIDI_3_LENS,
     SWISSCI_MRC_2_WELL,
     TargetPoint,
+    WellBoundary,
 )
 from xtalflow.domain.fragment_screening import (
     AssignmentOrder,
@@ -8038,3 +8039,80 @@ def test_the_plate_list_can_be_narrowed_to_the_open_experiments_plates(
 
     window.close()
     app.processEvents()
+
+
+class _CountingWellDetector:
+    """Detects instantly and says which images it was asked about."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def detect(self, image):
+        self.asked.append(image.image_key)
+        return WellBoundary(612.0, 512.0, 480.0, 480.0, 0.9)
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_walk_does_not_stop_to_detect_wells_detected_ahead_of_it(
+    tmp_path: Path,
+) -> None:
+    """Detection is a tenth of a second and it was paid at every step.
+
+    It is the same answer whenever it is asked for, so the plate is detected
+    in walk order on a worker thread and kept in the store the display reads.
+    What this pins is that the walk then asks for nothing.
+    """
+    app = QApplication.instance() or QApplication([])
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    window = ViewerWindow(RockMakerImageRepository(FIXTURE_ROOT), store)
+    detector = _CountingWellDetector()
+    window.well_detector = detector
+
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    images = len(window.controller.plate.images)
+    deadline = time.monotonic() + 60
+    while window._calibration_prefetch_busy and time.monotonic() < deadline:
+        app.processEvents()
+        QTest.qWait(20)
+    assert not window._calibration_prefetch_busy, "detecting ahead did not finish"
+    assert len(set(detector.asked)) == images, "every well of the plate, once"
+
+    detector.asked.clear()
+    for _ in range(min(20, images - 1)):
+        window.show_next()
+        app.processEvents()
+
+    assert detector.asked == [], "the walk paid for detection again"
+    assert window.current_calibration is not None
+    assert window.current_calibration.radius_x_px == 480.0
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_detecting_ahead_stops_when_the_window_closes(tmp_path: Path) -> None:
+    """A plate is twenty seconds of worker thread; it has to be told to stop."""
+    app = QApplication.instance() or QApplication([])
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    window = ViewerWindow(RockMakerImageRepository(FIXTURE_ROOT), store)
+
+    class _SlowDetector(_CountingWellDetector):
+        def detect(self, image):
+            time.sleep(0.01)
+            return super().detect(image)
+
+    window.well_detector = _SlowDetector()
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    assert window._calibration_prefetch_busy, "detecting ahead should have started"
+
+    window.close()
+    app.processEvents()
+    deadline = time.monotonic() + 30
+    while window._calibration_prefetch_busy and time.monotonic() < deadline:
+        app.processEvents()
+        QTest.qWait(50)
+
+    assert not window._calibration_prefetch_busy, "it went on after the window closed"
+    assert len(window.well_detector.asked) < len(window.controller.plate.images)

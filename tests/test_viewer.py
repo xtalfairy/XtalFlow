@@ -16,7 +16,7 @@ import pytest
 
 from xtalflow.domain.crystal_score import crystal_first_order
 from xtalflow.domain.plan_lifecycle import PlanRevision
-from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer
 from PyQt5.QtGui import QImage, QKeySequence, QMouseEvent, QPixmap
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
@@ -8165,5 +8165,36 @@ def test_the_wells_dock_is_not_refitted_at_every_cell_it_is_filled_with(
     assert modes_while_filling, "the dock was not filled"
     assert set(modes_while_filling) == {QHeaderView.Interactive}
     assert header.sectionResizeMode(0) == QHeaderView.ResizeToContents
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_opening_one_plate_after_another_leaves_no_timer_behind(
+    tmp_path: Path,
+) -> None:
+    """A poll made per plate is never collected while the window lives.
+
+    Nothing about a stopped timer is slow, but its handler holds the plate's
+    images and everything that run found, and a day at the beamline opens
+    plate after plate. Measured over eight rounds before this: one timer and
+    about 4 MB a round, and no release.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    app.processEvents()
+    settled = len(window.findChildren(QTimer))
+
+    for code in ("2069", "1070", "1100", "2070", "2069"):
+        window.load_plate(code, SWISSCI_MRC_2_WELL)
+        app.processEvents()
+        QTest.qWait(20)
+
+    assert len(window.findChildren(QTimer)) == settled
     window.close()
     app.processEvents()

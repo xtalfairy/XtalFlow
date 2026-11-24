@@ -266,7 +266,19 @@ class ViewerWindow(QMainWindow):
         self._calibration_services: dict[float, WellCalibrationService] = {}
         self._calibration_prefetch_busy = False
         self._calibration_prefetch_stop = False
-        self._calibration_prefetch_timer: QTimer | None = None
+        self._calibration_prefetch_worker: threading.Thread | None = None
+        self._calibration_prefetch_found: list[DetectedBoundary] = []
+        self._calibration_prefetch_set = ""
+        self._calibration_prefetch_format: PlateFormat | None = None
+        # One poll for the life of the window rather than one per plate, for
+        # the reason the share poll gives: a timer made on every plate opened
+        # is never collected while the window lives, and its handler holds
+        # that plate's images and everything the run found.
+        self._calibration_prefetch_poll = QTimer(self)
+        self._calibration_prefetch_poll.setInterval(200)
+        self._calibration_prefetch_poll.timeout.connect(
+            self._take_prefetched_calibrations
+        )
         self._share_check_busy = False
         self._share_reader = ShareReader()
         self._share_worker: threading.Thread | None = None
@@ -2632,31 +2644,26 @@ class ViewerWindow(QMainWindow):
             return
         if not images:
             return
-        image_set_id = image_set.id
         detector = self.well_detector
-        results: list[DetectedBoundary] = []
+        found: list[DetectedBoundary] = []
 
         def work() -> None:
             detect_boundaries(
                 detector,
                 images,
-                results.append,
+                found.append,
                 lambda: self._calibration_prefetch_stop,
             )
 
         self._calibration_prefetch_busy = True
         self._calibration_prefetch_stop = False
+        self._calibration_prefetch_found = found
+        self._calibration_prefetch_set = image_set.id
+        self._calibration_prefetch_format = plate_format
         worker = threading.Thread(target=work, name="xtalflow-wells", daemon=True)
-        poll = QTimer(self)
-        poll.setInterval(200)
-        poll.timeout.connect(
-            lambda: self._take_prefetched_calibrations(
-                poll, results, worker.is_alive(), image_set_id, plate_format
-            )
-        )
-        self._calibration_prefetch_timer = poll
+        self._calibration_prefetch_worker = worker
         operations_log.event(
-            "well-prefetch-started", image_set=image_set_id, images=len(images)
+            "well-prefetch-started", image_set=image_set.id, images=len(images)
         )
         try:
             worker.start()
@@ -2664,11 +2671,12 @@ class ViewerWindow(QMainWindow):
             # Same as scoring: the flag is what says a run is underway, so
             # leaving it raised would mean no plate is ever detected ahead
             # again. The walk still detects on arrival.
-            poll.deleteLater()
             self._calibration_prefetch_busy = False
+            self._calibration_prefetch_found = []
+            self._calibration_prefetch_worker = None
             operations_log.problem("well-prefetch-refused", reason=str(error))
             return
-        poll.start()
+        self._calibration_prefetch_poll.start()
 
     def _images_wanting_a_boundary(
         self, plate_format: PlateFormat
@@ -2689,22 +2697,23 @@ class ViewerWindow(QMainWindow):
                 wanted.append(image)
         return tuple(wanted)
 
-    def _take_prefetched_calibrations(
-        self,
-        poll: QTimer,
-        results: list[DetectedBoundary],
-        still_working: bool,
-        image_set_id: str,
-        plate_format: PlateFormat,
-    ) -> None:
+    def _take_prefetched_calibrations(self) -> None:
         """Keep what the worker has found so far, on this thread."""
+        worker = self._calibration_prefetch_worker
+        results = self._calibration_prefetch_found
+        plate_format = self._calibration_prefetch_format
+        # Asked before anything is taken: a worker that let go between two
+        # polls has already appended everything it is going to.
+        still_working = worker is not None and worker.is_alive()
         active = self.project_controller.active_image_set
-        if active is None or active.id != image_set_id:
+        if (
+            plate_format is None
+            or active is None
+            or active.id != self._calibration_prefetch_set
+        ):
             # The plate changed under the run, and what it found belongs to
             # the store of the plate that left.
-            poll.stop()
-            self._calibration_prefetch_stop = True
-            self._calibration_prefetch_busy = False
+            self._end_calibration_prefetch(announce=False)
             return
         while results:
             found = results.pop(0)
@@ -2725,9 +2734,21 @@ class ViewerWindow(QMainWindow):
                 service.refuse(found.image.image_key, found.refusal)
         if still_working and not self._calibration_prefetch_stop:
             return
-        poll.stop()
+        self._end_calibration_prefetch()
+
+    def _end_calibration_prefetch(self, announce: bool = True) -> None:
+        """Stop polling and let go of the run's images and answers."""
+        self._calibration_prefetch_poll.stop()
+        self._calibration_prefetch_stop = True
         self._calibration_prefetch_busy = False
-        operations_log.event("well-prefetch-finished", image_set=image_set_id)
+        self._calibration_prefetch_worker = None
+        self._calibration_prefetch_found = []
+        self._calibration_prefetch_format = None
+        if announce:
+            operations_log.event(
+                "well-prefetch-finished", image_set=self._calibration_prefetch_set
+            )
+        self._calibration_prefetch_set = ""
 
     def _apply_crystal_order(self) -> None:
         """Put the walk in the order the checkbox asks for, without moving."""

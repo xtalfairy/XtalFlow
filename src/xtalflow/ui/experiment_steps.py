@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
 
 from xtalflow.text import counted
 from xtalflow.ui import theme
+from xtalflow.ui.tables import filled_once
 from xtalflow.ui.forms import form_layout
 
 
@@ -241,11 +242,12 @@ class WorksheetsStep(QWidget):
 
     def show_instruments(self, rows: tuple[tuple[str, str, str, str], ...]) -> None:
         self.instrument_table.setRowCount(len(rows))
-        for row, values in enumerate(rows):
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setToolTip(value)
-                self.instrument_table.setItem(row, column, item)
+        with filled_once(self.instrument_table):
+            for row, values in enumerate(rows):
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    self.instrument_table.setItem(row, column, item)
         self.instrument_table.setFixedHeight(
             self.instrument_table.horizontalHeader().sizeHint().height()
             + sum(self.instrument_table.rowHeight(row) for row in range(len(rows)))
@@ -309,11 +311,12 @@ class WorksheetsStep(QWidget):
         """
         self.harvest_status_label.setText(status)
         self.harvest_table.setRowCount(len(rows))
-        for row, values in enumerate(rows):
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setToolTip(value)
-                self.harvest_table.setItem(row, column, item)
+        with filled_once(self.harvest_table):
+            for row, values in enumerate(rows):
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    self.harvest_table.setItem(row, column, item)
         self.harvest_toggle.setEnabled(bool(rows))
         if not rows and self.harvest_toggle.isChecked():
             self.harvest_toggle.setChecked(False)

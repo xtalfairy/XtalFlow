@@ -22,6 +22,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
     QApplication,
     QHBoxLayout,
+    QHeaderView,
     QMenuBar,
     QMessageBox,
     QStyle,
@@ -8116,3 +8117,53 @@ def test_detecting_ahead_stops_when_the_window_closes(tmp_path: Path) -> None:
 
     assert not window._calibration_prefetch_busy, "it went on after the window closed"
     assert len(window.well_detector.asked) < len(window.controller.plate.images)
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_wells_dock_is_not_refitted_at_every_cell_it_is_filled_with(
+    tmp_path: Path,
+) -> None:
+    """Every click that places a position fills this table again.
+
+    With the header left on ResizeToContents, each cell makes Qt measure
+    every row the column already has, and clearContents leaves the row count
+    where it was - so the first fill is quick and every refresh after it is
+    quadratic. The dock at 320 rows took 7.7 s a refresh here and 26.5 s at
+    640 rows on the instrument, which froze the window and every other tab
+    with it.
+
+    What this pins is the mechanism rather than a time, because a time would
+    have to be measured on a populated table to mean anything, and the
+    numbers above are what the bench scripts are for.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    window.load_plate("1070", SWISSCI_MIDI_3_LENS)
+    window._calibration_prefetch_stop = True
+    window.show()
+    window.target_summary_dock.show()
+    app.processEvents()
+    window._handle_image_click(600, 500, Qt.LeftButton)
+    assert window.target_summary_table.rowCount() == 1
+
+    table = window.target_summary_table
+    header = table.horizontalHeader()
+    modes_while_filling = []
+    original = table.setItem
+
+    def spy(row, column, item):
+        modes_while_filling.append(header.sectionResizeMode(column))
+        original(row, column, item)
+
+    table.setItem = spy
+    window._refresh_target_summary()
+
+    assert modes_while_filling, "the dock was not filled"
+    assert set(modes_while_filling) == {QHeaderView.Interactive}
+    assert header.sectionResizeMode(0) == QHeaderView.ResizeToContents
+    window.close()
+    app.processEvents()

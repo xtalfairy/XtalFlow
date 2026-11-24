@@ -84,6 +84,7 @@ from xtalflow.domain.worksheets import (
 from xtalflow.infrastructure.mxlive_config import MxLiveAccount
 from xtalflow.text import counted
 from xtalflow.ui import theme
+from xtalflow.ui.tables import filled_once
 from xtalflow.ui.forms import form_layout
 from xtalflow.ui.help_button import HelpButton
 
@@ -550,10 +551,11 @@ class PlanEditorBase(QWidget):
     @staticmethod
     def _set_preview_rows(table: QTableWidget, rows: tuple[tuple[str, ...], ...]) -> None:
         table.setRowCount(len(rows))
-        for row_index, values in enumerate(rows):
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                table.setItem(row_index, column, item)
+        with filled_once(table):
+            for row_index, values in enumerate(rows):
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    table.setItem(row_index, column, item)
 
 
 def _require_writable_library(
@@ -1149,31 +1151,32 @@ class FragmentScreeningEditor(PlanEditorBase):
         self._show_field_error("")
         self._refresh_assignments(plan, selected_library, volume)
         self.table.setRowCount(len(plan.assignments))
-        for row, assignment in enumerate(plan.assignments):
-            selected_well = assignment.selected_well
-            usage_label, usage_tooltip = _well_usage_display(
-                self.well_usage.get(selected_well.image_key, ())
-            )
-            values = (
-                str(row + 1),
-                selected_well.plate_code,
-                selected_well.well_address,
-                str(len(selected_well.soaking_positions)),
-                usage_label,
-                assignment.fragment.compound_id,
-                f"{assignment.fragment.source_plate} / {assignment.fragment.source_well}",
-                f"{assignment.total_volume_nl} nL",
-                _per_position_text(
-                    transfer.volume_nl for transfer in assignment.transfers
-                ),
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 4:
-                    item.setToolTip(usage_tooltip)
-                    if usage_tooltip:
-                        item.setForeground(QColor(theme.ATTENTION))
-                self.table.setItem(row, column, item)
+        with filled_once(self.table):
+            for row, assignment in enumerate(plan.assignments):
+                selected_well = assignment.selected_well
+                usage_label, usage_tooltip = _well_usage_display(
+                    self.well_usage.get(selected_well.image_key, ())
+                )
+                values = (
+                    str(row + 1),
+                    selected_well.plate_code,
+                    selected_well.well_address,
+                    str(len(selected_well.soaking_positions)),
+                    usage_label,
+                    assignment.fragment.compound_id,
+                    f"{assignment.fragment.source_plate} / {assignment.fragment.source_well}",
+                    f"{assignment.total_volume_nl} nL",
+                    _per_position_text(
+                        transfer.volume_nl for transfer in assignment.transfers
+                    ),
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column == 4:
+                        item.setToolTip(usage_tooltip)
+                        if usage_tooltip:
+                            item.setForeground(QColor(theme.ATTENTION))
+                    self.table.setItem(row, column, item)
         self._set_preview_rows(
             self.echo_table, tuple(row.values() for row in build_echo_worksheet(plan))
         )
@@ -1335,28 +1338,29 @@ class FragmentScreeningEditor(PlanEditorBase):
                     per_position = "—"
                 rows.append((well, fragment, per_position, " · ".join(issues)))
         table.setRowCount(len(rows))
-        for row, (well, fragment, per_position, issue) in enumerate(rows):
-            usages = self.well_usage.get(well.image_key, ())
-            _, usage_tooltip = _well_usage_display(usages)
-            check = f"{theme.SYMBOL_ATTENTION} {issue}" if issue else (
-                "Used in another experiment" if usages else ""
-            )
-            values = (
-                f"{well.plate_code} {well.well_address}",
-                str(len(well.soaking_positions)),
-                fragment,
-                per_position,
-                check,
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 4:
-                    item.setToolTip(issue or usage_tooltip)
-                    if issue:
-                        item.setForeground(QColor(theme.ATTENTION))
-                    elif usages:
-                        item.setForeground(QColor(theme.TEXT_MUTED))
-                table.setItem(row, column, item)
+        with filled_once(table):
+            for row, (well, fragment, per_position, issue) in enumerate(rows):
+                usages = self.well_usage.get(well.image_key, ())
+                _, usage_tooltip = _well_usage_display(usages)
+                check = f"{theme.SYMBOL_ATTENTION} {issue}" if issue else (
+                    "Used in another experiment" if usages else ""
+                )
+                values = (
+                    f"{well.plate_code} {well.well_address}",
+                    str(len(well.soaking_positions)),
+                    fragment,
+                    per_position,
+                    check,
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column == 4:
+                        item.setToolTip(issue or usage_tooltip)
+                        if issue:
+                            item.setForeground(QColor(theme.ATTENTION))
+                        elif usages:
+                            item.setForeground(QColor(theme.TEXT_MUTED))
+                    table.setItem(row, column, item)
 
     def _show_counts(self, fragments: int, wells: int) -> None:
         if fragments < wells:
@@ -1467,29 +1471,30 @@ class RawCrystalEditor(PlanEditorBase):
         self.error_label.setText("")
         self._show_plan_problem("")
         self.summary_table.setRowCount(len(plan.selections))
-        for row, selection in enumerate(plan.selections):
-            selected_well = selection.selected_well
-            position = selection.position
-            usage_label, usage_tooltip = _well_usage_display(
-                self.well_usage.get(selected_well.image_key, ())
-            )
-            values = (
-                str(row + 1), selected_well.plate_code,
-                selected_well.well_address, str(position.position_order),
-                usage_label,
-                position.selected_at.isoformat(timespec="seconds"),
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 3:
-                    # Keep the persistence identity available to the UI without
-                    # exposing an implementation UUID as an operator-facing value.
-                    item.setData(Qt.UserRole, position.source_target_id)
-                if column == 4:
-                    item.setToolTip(usage_tooltip)
-                    if usage_tooltip:
-                        item.setForeground(QColor(theme.ATTENTION))
-                self.summary_table.setItem(row, column, item)
+        with filled_once(self.summary_table):
+            for row, selection in enumerate(plan.selections):
+                selected_well = selection.selected_well
+                position = selection.position
+                usage_label, usage_tooltip = _well_usage_display(
+                    self.well_usage.get(selected_well.image_key, ())
+                )
+                values = (
+                    str(row + 1), selected_well.plate_code,
+                    selected_well.well_address, str(position.position_order),
+                    usage_label,
+                    position.selected_at.isoformat(timespec="seconds"),
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column == 3:
+                        # Keep the persistence identity available to the UI without
+                        # exposing an implementation UUID as an operator-facing value.
+                        item.setData(Qt.UserRole, position.source_target_id)
+                    if column == 4:
+                        item.setToolTip(usage_tooltip)
+                        if usage_tooltip:
+                            item.setForeground(QColor(theme.ATTENTION))
+                    self.summary_table.setItem(row, column, item)
         self._set_preview_rows(self.shifter_table, tuple(row.values() for row in rows))
         self._refresh_facts()
         self._refresh_experiment_id()
@@ -1599,14 +1604,15 @@ def _refresh_labwork_preview(
 
 def _populate_webdb_table(table: QTableWidget, records: tuple) -> None:
     table.setRowCount(len(records))
-    for row_index, record in enumerate(records):
-        payload = record.to_payload()
-        values = tuple(str(payload[column]) for column in LABWORK_COLUMNS)
-        tooltip = json.dumps(payload, ensure_ascii=False, indent=2)
-        for column, value in enumerate(values):
-            item = QTableWidgetItem(value)
-            item.setToolTip(tooltip)
-            table.setItem(row_index, column, item)
+    with filled_once(table):
+        for row_index, record in enumerate(records):
+            payload = record.to_payload()
+            values = tuple(str(payload[column]) for column in LABWORK_COLUMNS)
+            tooltip = json.dumps(payload, ensure_ascii=False, indent=2)
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(tooltip)
+                table.setItem(row_index, column, item)
 
 
 def _set_webdb_account_status(

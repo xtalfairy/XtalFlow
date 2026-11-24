@@ -144,6 +144,7 @@ from xtalflow.ui.home_page import (
     WorkspaceEntry,
 )
 from xtalflow.ui import theme
+from xtalflow.ui.tables import filled_once
 from xtalflow.ui.experiment_coordinator import ExperimentCoordinator
 from xtalflow.ui.errors import IMAGE_SOURCE_ERRORS, STORE_ERRORS
 from xtalflow.ui.calibration_inspector import CalibrationInspector, calibration_status
@@ -1810,77 +1811,80 @@ class ViewerWindow(QMainWindow):
             self.target_summary_table.setSortingEnabled(False)
             self.target_summary_table.clearContents()
             self.target_summary_table.setRowCount(len(wells))
-            for row, well in enumerate(wells):
-                image_set = image_sets[well.image_set_id]
-                plate_format = plate_format_by_id(
-                    image_set.plate_format_id, image_set.plate_format_version
-                )
-                address = (
-                    str(
-                        plate_format.address_for(
-                            well.image.well_number, well.image.drop_number
-                        )
+            # Fitting the columns at every cell is what made a click on a
+            # plate with hundreds of selected wells take seconds.
+            with filled_once(self.target_summary_table):
+                for row, well in enumerate(wells):
+                    image_set = image_sets[well.image_set_id]
+                    plate_format = plate_format_by_id(
+                        image_set.plate_format_id, image_set.plate_format_version
                     )
-                    if plate_format is not None
-                    else f"{well.image.well_number}/d{well.image.drop_number}"
-                )
-                if well.calibration is None:
-                    boundary = "None"
-                else:
-                    method = (
-                        "Manual"
-                        if well.calibration.method
-                        is CalibrationMethod.MANUAL_THREE_POINT
-                        else f"Auto {percent(well.calibration.confidence)}"
-                    )
-                    confirmation = (
-                        "Confirmed" if well.calibration.confirmed else "Unconfirmed"
-                    )
-                    boundary = f"{method} · {confirmation}"
-                issue_labels = {
-                    TargetValidationIssue.CALIBRATION_MISSING: "No boundary",
-                    TargetValidationIssue.OUTSIDE_WELL:
-                        f"Outside well ({well.outside_count})",
-                    TargetValidationIssue.CALIBRATION_UNCONFIRMED: "Unconfirmed",
-                }
-                worst = well.worst_issue
-                validation_status = (
-                    f"{theme.SYMBOL_OK} Ready" if worst is None
-                    else f"{theme.SYMBOL_ATTENTION} {issue_labels[worst]}"
-                )
-                values = (
-                    well.image.plate_code,
-                    address,
-                    boundary,
-                    str(len(well.targets)),
-                    f"{well.outside_count} of {len(well.targets)}"
-                    if well.outside_count else "",
-                    validation_status,
-                )
-                tooltip = (
-                    f"Well boundary: {boundary}\n"
-                    f"{counted(len(well.targets), 'soaking position')}\n"
-                    f"{well.image.path.resolve()}"
-                )
-                for column, value in enumerate(values):
-                    item = QTableWidgetItem(value)
-                    item.setToolTip(tooltip)
-                    if column in (3, 4):
-                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                    if column == 5:
-                        item.setForeground(
-                            QColor(theme.OK if well.is_ready else theme.ATTENTION)
+                    address = (
+                        str(
+                            plate_format.address_for(
+                                well.image.well_number, well.image.drop_number
+                            )
                         )
-                    if column == 0:
-                        item.setData(Qt.UserRole, well.image_set_id)
-                        item.setData(Qt.UserRole + 1, well.image.image_key)
-                        item.setData(
-                            Qt.UserRole + 2,
-                            tuple(target.id for target in well.targets),
+                        if plate_format is not None
+                        else f"{well.image.well_number}/d{well.image.drop_number}"
+                    )
+                    if well.calibration is None:
+                        boundary = "None"
+                    else:
+                        method = (
+                            "Manual"
+                            if well.calibration.method
+                            is CalibrationMethod.MANUAL_THREE_POINT
+                            else f"Auto {percent(well.calibration.confidence)}"
                         )
-                    self.target_summary_table.setItem(row, column, item)
-                if (well.image_set_id, well.image.image_key) == current_well:
-                    restored_row = row
+                        confirmation = (
+                            "Confirmed" if well.calibration.confirmed else "Unconfirmed"
+                        )
+                        boundary = f"{method} · {confirmation}"
+                    issue_labels = {
+                        TargetValidationIssue.CALIBRATION_MISSING: "No boundary",
+                        TargetValidationIssue.OUTSIDE_WELL:
+                            f"Outside well ({well.outside_count})",
+                        TargetValidationIssue.CALIBRATION_UNCONFIRMED: "Unconfirmed",
+                    }
+                    worst = well.worst_issue
+                    validation_status = (
+                        f"{theme.SYMBOL_OK} Ready" if worst is None
+                        else f"{theme.SYMBOL_ATTENTION} {issue_labels[worst]}"
+                    )
+                    values = (
+                        well.image.plate_code,
+                        address,
+                        boundary,
+                        str(len(well.targets)),
+                        f"{well.outside_count} of {len(well.targets)}"
+                        if well.outside_count else "",
+                        validation_status,
+                    )
+                    tooltip = (
+                        f"Well boundary: {boundary}\n"
+                        f"{counted(len(well.targets), 'soaking position')}\n"
+                        f"{well.image.path.resolve()}"
+                    )
+                    for column, value in enumerate(values):
+                        item = QTableWidgetItem(value)
+                        item.setToolTip(tooltip)
+                        if column in (3, 4):
+                            item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                        if column == 5:
+                            item.setForeground(
+                                QColor(theme.OK if well.is_ready else theme.ATTENTION)
+                            )
+                        if column == 0:
+                            item.setData(Qt.UserRole, well.image_set_id)
+                            item.setData(Qt.UserRole + 1, well.image.image_key)
+                            item.setData(
+                                Qt.UserRole + 2,
+                                tuple(target.id for target in well.targets),
+                            )
+                        self.target_summary_table.setItem(row, column, item)
+                    if (well.image_set_id, well.image.image_key) == current_well:
+                        restored_row = row
             if restored_row is not None:
                 self.target_summary_table.setCurrentCell(restored_row, 0)
         finally:

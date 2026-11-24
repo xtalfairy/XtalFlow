@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
 
 from xtalflow.application.beamline_history import PastExperiment
 from xtalflow.ui import theme
+from xtalflow.ui.tables import filled_once
 from xtalflow.ui.home_page import PLAN_TYPE_TITLES, panel_toggle_button
 
 
@@ -181,11 +182,12 @@ class MxLiveHistoryPage(QWidget):
     def show_experiments(self, experiments: tuple[PastExperiment, ...]) -> None:
         self._experiments = experiments
         self.experiment_table.setRowCount(len(experiments))
-        for row, experiment in enumerate(experiments):
-            for column, value in enumerate(self._row(experiment)):
-                item = QTableWidgetItem(value)
-                item.setToolTip(value)
-                self.experiment_table.setItem(row, column, item)
+        with filled_once(self.experiment_table):
+            for row, experiment in enumerate(experiments):
+                for column, value in enumerate(self._row(experiment)):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    self.experiment_table.setItem(row, column, item)
         self.experiment_table.setVisible(bool(experiments))
         self.empty_label.setVisible(not experiments)
         if not experiments:
@@ -235,21 +237,22 @@ class MxLiveHistoryPage(QWidget):
             experiment.records, key=lambda item: int(_text(item, "crystal_no") or 0)
         )
         self.crystal_table.setRowCount(len(records))
-        for row, record in enumerate(records):
-            values = (
-                _text(record, "crystal_no"),
-                record.plate_code or "",
-                record.plate_well or "",
-                _text(record, "soak_id"),
-                _text(record, "soak_smile"),
-                _text(record, "soak_vol"),
-                record.harvest_time or "",
-                record.puck_name or "",
-                _text(record, "puck_nohole"),
-                _text(record, "harvest_comment"),
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setToolTip(value)
-                self.crystal_table.setItem(row, column, item)
+        with filled_once(self.crystal_table):
+            for row, record in enumerate(records):
+                values = (
+                    _text(record, "crystal_no"),
+                    record.plate_code or "",
+                    record.plate_well or "",
+                    _text(record, "soak_id"),
+                    _text(record, "soak_smile"),
+                    _text(record, "soak_vol"),
+                    record.harvest_time or "",
+                    record.puck_name or "",
+                    _text(record, "puck_nohole"),
+                    _text(record, "harvest_comment"),
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    self.crystal_table.setItem(row, column, item)
         self.crystal_table.show()

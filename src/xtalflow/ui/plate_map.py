@@ -37,6 +37,9 @@ from xtalflow.ui import theme
 # wells and the map stops reading as wells at all. The map is 456 px wide
 # against 384.
 CELL = 34
+# The smallest the cells go before the plate stops being readable at all.
+# Below this the four quarters of a well are not telling apart by eye.
+CELL_MIN = 26
 GAP = 2
 # The marks sit in a box inside the cell, not out to its edge. Two subwells
 # one above the other are about as far apart as two in neighbouring wells,
@@ -64,11 +67,14 @@ GLYPHS = {
     "empty": (EMPTY_GLYPH, theme.TEXT_TERTIARY),
 }
 CHOSEN_GLYPH = "●"
+# One paragraph, because every line of it is a line the plate does not get:
+# the panel is 400px tall on the instrument with both docks open, and a
+# four-line legend took ninety of them.
 LEGEND = (
-    f"One mark per subwell.   {CRYSTAL_GLYPH} crystal   {NO_CRYSTAL_GLYPH} no crystal   "
+    f"One mark per subwell, where that subwell sits in the well.   "
+    f"{CRYSTAL_GLYPH} crystal   {NO_CRYSTAL_GLYPH} no crystal   "
     f"{EMPTY_GLYPH} empty   {UNSCORED_GLYPH} not scored   "
-    f"underlined = positions placed in that subwell   shaded = reviewed\n"
-    f"Each mark sits where its subwell sits in the well."
+    f"underlined = positions placed   shaded = reviewed"
 )
 
 
@@ -114,7 +120,13 @@ class PlateMap(QWidget):
         self._format: PlateFormat | None = None
         self._cells: dict[int, WellCell] = {}
         self._current_well: int | None = None
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        # Not Fixed any more. Fixed means the widget is drawn at its hint
+        # whatever it is given, and what it is not given is cut off: on the
+        # instrument, with both docks open, the panel had 400 px and the map
+        # wanted 462, so rows G and H of every plate were simply not there -
+        # no scrollbar, no mark, nothing to say a quarter of the plate was
+        # missing. A map that is too small to read is a thing you can see.
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self.setAccessibleName("Plate map")
 
     def show_plate(
@@ -157,24 +169,45 @@ class PlateMap(QWidget):
         return self._format.columns if self._format is not None else 0
 
     def sizeHint(self) -> QSize:
+        return self._size_at(CELL)
+
+    def minimumSizeHint(self) -> QSize:
+        return self._size_at(CELL_MIN)
+
+    def _size_at(self, cell: int) -> QSize:
         if self._format is None:
             return QSize(0, 0)
         return QSize(
-            MARGIN_LEFT + self.columns * (CELL + GAP),
-            MARGIN_TOP + self.rows * (CELL + GAP),
+            MARGIN_LEFT + self.columns * (cell + GAP),
+            MARGIN_TOP + self.rows * (cell + GAP),
         )
+
+    @property
+    def _cell(self) -> int:
+        """The largest cells that put the whole plate in the room there is.
+
+        Worked out from the widget's size each time rather than kept from a
+        resize event: a widget that has not been shown is resized without
+        one being delivered, and a cell size that is only right after an
+        event is a cell size that is sometimes wrong.
+        """
+        if self._format is None:
+            return CELL
+        across = (self.width() - MARGIN_LEFT) // self.columns - GAP
+        down = (self.height() - MARGIN_TOP) // self.rows - GAP
+        return max(CELL_MIN, min(CELL, across, down))
 
     def _cell_rect(self, row: int, column: int) -> tuple[int, int]:
         return (
-            MARGIN_LEFT + column * (CELL + GAP),
-            MARGIN_TOP + row * (CELL + GAP),
+            MARGIN_LEFT + column * (self._cell + GAP),
+            MARGIN_TOP + row * (self._cell + GAP),
         )
 
     def _well_at(self, x: int, y: int) -> int | None:
         if self._format is None:
             return None
-        column = (x - MARGIN_LEFT) // (CELL + GAP)
-        row = (y - MARGIN_TOP) // (CELL + GAP)
+        column = (x - MARGIN_LEFT) // (self._cell + GAP)
+        row = (y - MARGIN_TOP) // (self._cell + GAP)
         if not (0 <= row < self.rows and 0 <= column < self.columns):
             return None
         return row * self.columns + column + 1
@@ -231,11 +264,13 @@ class PlateMap(QWidget):
         painter.setPen(QColor(theme.TEXT_TERTIARY))
         for column in range(self.columns):
             x, _ = self._cell_rect(0, column)
-            painter.drawText(x, 0, CELL, MARGIN_TOP, Qt.AlignCenter, str(column + 1))
+            painter.drawText(
+                x, 0, self._cell, MARGIN_TOP, Qt.AlignCenter, str(column + 1)
+            )
         for row in range(self.rows):
             _, y = self._cell_rect(row, 0)
             painter.drawText(
-                0, y, MARGIN_LEFT, CELL, Qt.AlignCenter, chr(ord("A") + row)
+                0, y, MARGIN_LEFT, self._cell, Qt.AlignCenter, chr(ord("A") + row)
             )
 
         for row in range(self.rows):
@@ -257,10 +292,10 @@ class PlateMap(QWidget):
             QColor(theme.SELECTED) if cell is not None and cell.reviewed
             else QColor("#FFFFFF")
         )
-        painter.drawRoundedRect(x, y, CELL, CELL, 4, 4)
+        painter.drawRoundedRect(x, y, self._cell, self._cell, 4, 4)
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(QColor(theme.BORDER), 1))
-        painter.drawRoundedRect(x, y, CELL, CELL, 4, 4)
+        painter.drawRoundedRect(x, y, self._cell, self._cell, 4, 4)
 
         if cell is None:
             return
@@ -270,7 +305,9 @@ class PlateMap(QWidget):
         if well_number == self._current_well:
             painter.setPen(QPen(QColor(theme.FOCUS), 2))
             painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(x + 1, y + 1, CELL - 2, CELL - 2, 4, 4)
+            painter.drawRoundedRect(
+                x + 1, y + 1, self._cell - 2, self._cell - 2, 4, 4
+            )
 
 
     def _paint_drop_marks(self, painter: QPainter, cell: WellCell, x: int, y: int) -> None:
@@ -301,7 +338,7 @@ class PlateMap(QWidget):
         # photographed.
         rows = self._format.subwell_rows if self._format is not None else 1
         columns = self._format.subwell_columns if self._format is not None else 1
-        inner = CELL - 2 * MARK_INSET
+        inner = self._cell - 2 * MARK_INSET
         slot_x = inner / columns
         slot_y = inner / rows
         # Room below each mark for the underline a picked subwell takes,
@@ -406,9 +443,13 @@ class PlateMapPanel(QWidget):
         layout.setSpacing(theme.SPACING_S)
         layout.addWidget(self.heading_label)
         layout.addWidget(self.status_label)
-        layout.addWidget(self.map, 0, Qt.AlignLeft | Qt.AlignTop)
+        # No alignment flag on the map, and the stretch it used to need is
+        # its own. A layout hands an aligned item exactly its sizeHint and
+        # neither grows nor shrinks it, so a map that asked for more height
+        # than the dock had was drawn at the height it asked for and cut off
+        # at the bottom: rows G and H of every plate, with nothing to say so.
+        layout.addWidget(self.map, 1)
         layout.addWidget(self.legend_label)
-        layout.addStretch()
         self.setLayout(layout)
 
     def show_plate(self, heading: str, plate_format, cells, current_well=None) -> None:

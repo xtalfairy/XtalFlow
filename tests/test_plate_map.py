@@ -7,7 +7,8 @@ from PyQt5.QtWidgets import QApplication
 
 from xtalflow.domain.plate_format import SWISSCI_MIDI_3_LENS, SWISSCI_MRC_2_WELL
 from xtalflow.ui.plate_map import (
-    CELL, DOT, GAP, MARGIN_LEFT, MARGIN_TOP, DropMark, PlateMap, WellCell,
+    CELL, CELL_MIN, DOT, GAP, LEGEND, MARGIN_LEFT, MARGIN_TOP, DropMark,
+    PlateMap, PlateMapPanel, WellCell,
 )
 
 # The corner the chosen dot is drawn in, left out when comparing two cells.
@@ -448,3 +449,46 @@ def test_a_well_missing_a_drop_keeps_its_other_subwells_where_they_belong(app) -
     assert column_of_ink(2, 0) == {0}, "and in the left half of a well missing d"
     assert column_of_ink(1, 1) == {0, 1}, "c and d fill the bottom of a whole well"
     assert column_of_ink(2, 1) == {0}, "c alone stays where c belongs"
+
+
+def test_the_whole_plate_is_drawn_in_whatever_room_the_dock_gives_it(app) -> None:
+    """On the instrument, rows G and H were simply not there.
+
+    Both docks open on a 1920x1080 screen leaves the map's panel 400 px
+    tall; at 34 px cells with the legend under it the map wanted 462. The
+    widget was Fixed, so it was drawn at the size it asked for and the rest
+    was cut off - no scrollbar, no mark, nothing to say that a quarter of
+    the plate was missing. Smaller cells are a thing you can see.
+    """
+    plate_map = PlateMap()
+    plate_map.show_plate(SWISSCI_MIDI_3_LENS, (_cell(1, label="crystal"),))
+    wanted = plate_map.sizeHint()
+
+    # The room the instrument's panel actually had for the map.
+    plate_map.resize(wanted.width(), 252)
+    bottom_row = plate_map._cell_rect(plate_map.rows - 1, 0)[1]
+
+    assert plate_map._cell < CELL, "it shrank to fit"
+    assert plate_map._cell >= CELL_MIN, "and not past being readable"
+    assert bottom_row + plate_map._cell <= 252, "the last row is inside the widget"
+
+    # Given what it asks for, it draws at the size it asked for.
+    plate_map.resize(wanted)
+
+    assert plate_map._cell == CELL
+    assert plate_map.minimumSizeHint().height() < wanted.height()
+
+
+def test_the_legend_is_one_paragraph(app) -> None:
+    """Every line of it is a line the plate does not get.
+
+    The panel is 400 px tall on the instrument with both docks open. A
+    four-line legend took ninety of them, which is two rows of wells.
+    """
+    plate_map = PlateMapPanel()
+    plate_map.legend_label.resize(526, 100)
+
+    assert "\n" not in LEGEND, "one paragraph, wrapped by the label"
+    assert "where that subwell sits in the well" in LEGEND, (
+        "the placement still has to be said; it is said in the first line"
+    )

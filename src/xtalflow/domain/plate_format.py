@@ -28,6 +28,32 @@ class LensDefinition:
     echo_y_correction_um: int = 0
     destination_row_offset: int = 0
     destination_column_offset: int = 0
+    # Where this subwell sits inside the well, as a place in a two-by-two
+    # grid seen from above the plate, rows A-H down and columns 1-12 across.
+    # Drawing only: nothing computed for a plan or for the ECHO reads these.
+    #
+    # Read off the makers' drawings on 2026-11-30, not inferred here:
+    #
+    #   3 lens   Swissci's own well diagram, in Molecular Dimensions'
+    #            "Swissci 96 Well 3 Drop Plates" brochure, draws a well as
+    #            four quarters with columns 1, 2 across and rows A, B down:
+    #            lens top left, reservoir top right, lens bottom left, lens
+    #            bottom right.
+    #   2 well   The MRC-LMB plate drawing (the laboratory that designed the
+    #            plate with Swissci) draws each well as the reservoir on the
+    #            left with the two drops one above the other on the right.
+    #            Swissci's own dimensioned drawing shows the same well with
+    #            the drops side by side and the reservoir below, because
+    #            that sheet stands the plate on its short edge - its own
+    #            dimensions say so, 11 x 9.03 mm down the twelve columns and
+    #            7 x 9.03 mm across the eight rows.
+    #
+    # Which lens is which letter is not on either drawing, and comes from
+    # the ECHO destination mapping below: each subwell maps to the 384-well
+    # directly under it, and the d lens is corrected 0.7 mm in x against c,
+    # which only makes sense for two subwells side by side.
+    subwell_row: int = 0
+    subwell_column: int = 0
 
 
 @dataclass(frozen=True)
@@ -58,6 +84,16 @@ class PlateFormat:
             index % self.columns + 1,
             lens.suffix,
         )
+
+    @property
+    def subwell_rows(self) -> int:
+        """How many rows of subwells a well is drawn as."""
+        return max((lens.subwell_row for lens in self.lenses), default=0) + 1
+
+    @property
+    def subwell_columns(self) -> int:
+        """How many columns of subwells a well is drawn as."""
+        return max((lens.subwell_column for lens in self.lenses), default=0) + 1
 
     def lens_for(self, drop_number: int) -> LensDefinition:
         lens = next(
@@ -116,8 +152,11 @@ SWISSCI_MIDI_3_LENS = PlateFormat(
     1,
     "Swissci Midi 3 Lens (HR3-194)",
     (
-        LensDefinition(1, "a", 2.77),
-        LensDefinition(2, "c", 2.77, destination_row_offset=1),
+        LensDefinition(1, "a", 2.77, subwell_row=0, subwell_column=0),
+        LensDefinition(
+            2, "c", 2.77, destination_row_offset=1,
+            subwell_row=1, subwell_column=0,
+        ),
         # The physical c-to-d pitch is 3.8 mm, while the mapped 384-well
         # destination pitch is 4.5 mm.  The d lens is therefore 0.7 mm left
         # of its mapped ECHO destination-well centre.
@@ -128,6 +167,8 @@ SWISSCI_MIDI_3_LENS = PlateFormat(
             echo_x_correction_um=-700,
             destination_row_offset=1,
             destination_column_offset=1,
+            subwell_row=1,
+            subwell_column=1,
         ),
     ),
     instrument_name="SwissCI-MRC-3d",
@@ -138,13 +179,20 @@ SWISSCI_MRC_2_WELL = PlateFormat(
     1,
     "Swissci MRC 2 Well (3-082/083)",
     (
-        LensDefinition(1, "a", 2.8, destination_column_offset=1),
+        # Both drops to one side of the well, one above the other; the
+        # other side is the reservoir.
+        LensDefinition(
+            1, "a", 2.8, destination_column_offset=1,
+            subwell_row=0, subwell_column=1,
+        ),
         LensDefinition(
             2,
             "b",
             2.8,
             destination_row_offset=1,
             destination_column_offset=1,
+            subwell_row=1,
+            subwell_column=1,
         ),
     ),
     instrument_name="SwissCI-MRC-2d",

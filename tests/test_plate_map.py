@@ -102,6 +102,23 @@ def _cell_corner_has(image, plate_map: PlateMap, well: int, colour: str) -> bool
     )
 
 
+def _drops(*labels_and_counts) -> tuple[DropMark, ...]:
+    """Drop marks placed where the 3 lens format puts its subwells.
+
+    a top left, c bottom left, d bottom right, which is where they are in
+    the well - the window builds them this way from the plate format, so a
+    fixture that leaves them at (0, 0) draws three marks on one spot.
+    """
+    return tuple(
+        DropMark(
+            label, count, lens.subwell_row, lens.subwell_column,
+        )
+        for (label, count), lens in zip(
+            labels_and_counts, SWISSCI_MIDI_3_LENS.lenses
+        )
+    )
+
+
 def test_a_picked_drop_keeps_its_shape_and_is_not_marked_by_colour_alone(app) -> None:
     """The count used to be drawn in place of the class, which hid it.
 
@@ -115,8 +132,8 @@ def test_a_picked_drop_keeps_its_shape_and_is_not_marked_by_colour_alone(app) ->
     from PyQt5.QtGui import QImage
 
     plate_map = PlateMap()
-    crystal = (DropMark("crystal"), DropMark("no crystal"), DropMark("empty"))
-    picked = (DropMark("crystal", 2),) + crystal[1:]
+    crystal = _drops(("crystal", 0), ("no crystal", 0), ("empty", 0))
+    picked = _drops(("crystal", 2), ("no crystal", 0), ("empty", 0))
     plate_map.show_plate(
         SWISSCI_MIDI_3_LENS,
         (
@@ -127,12 +144,17 @@ def test_a_picked_drop_keeps_its_shape_and_is_not_marked_by_colour_alone(app) ->
     image = _rendered(plate_map).convertToFormat(QImage.Format_Grayscale8)
 
     def band(cell_offset: int) -> list[int]:
-        """The strip under the first drop's mark, where the underline goes."""
+        """The strip under the first drop's mark, where the underline goes.
+
+        The first drop of a 3 lens well is the top left quarter of the cell,
+        so the strip is under that quarter rather than under a cell-wide row
+        of marks: the subwells are drawn where they sit in the well.
+        """
         left_edge = MARGIN_LEFT + cell_offset * (CELL + GAP)
         return [
             image.pixel(left_edge + across, MARGIN_TOP + down)
-            for across in range(1, CELL // 3)
-            for down in range(18, 24)
+            for across in range(1, CELL // 2)
+            for down in range(16, 19)
         ]
 
     # Under the mark, the picked drop has ink the unpicked one does not.
@@ -160,12 +182,17 @@ def test_every_subwell_of_a_well_gets_a_mark_of_its_own(app) -> None:
     from PyQt5.QtGui import QImage
 
     plate_map = PlateMap()
-    one = (DropMark("crystal"), DropMark("no crystal"), DropMark("no crystal"))
+    one = _drops(("crystal", 0), ("no crystal", 0), ("no crystal", 0))
     plate_map.show_plate(
         SWISSCI_MIDI_3_LENS,
         (
             _cell(1, label="crystal", drops=one, image_index=0),
-            _cell(2, label="crystal", drops=(DropMark("crystal"),) * 3, image_index=3),
+            _cell(
+                2,
+                label="crystal",
+                drops=_drops(("crystal", 0), ("crystal", 0), ("crystal", 0)),
+                image_index=3,
+            ),
         ),
     )
     image = _rendered(plate_map).convertToFormat(QImage.Format_Grayscale8)
@@ -306,3 +333,39 @@ def test_a_well_counts_as_reviewed_only_when_every_drop_is(app) -> None:
     controller.session.mark_reviewed(images[2])
     (cell,) = plate_map_cells(controller, {}, {})
     assert cell.reviewed
+
+
+def test_each_subwell_is_drawn_where_the_maker_says_it_sits(app) -> None:
+    """The places come off the makers' drawings, read on 2026-11-30.
+
+    3 lens: Swissci's own well diagram, in Molecular Dimensions' "Swissci
+    96 Well 3 Drop Plates" brochure, draws a well as four quarters with
+    columns 1, 2 across and rows A, B down - lens top left, reservoir top
+    right, lens bottom left, lens bottom right.
+
+    2 well: the MRC-LMB plate drawing, from the laboratory that designed
+    the plate with Swissci, draws the reservoir on the left of each well
+    with the two drops one above the other on the right.
+
+    Pinned here because the marks are drawn from these numbers, and a map
+    that puts a subwell in the wrong corner is worse than one that puts
+    them in a row: it is wrong rather than merely unhelpful.
+    """
+    places = {
+        lens.suffix: (lens.subwell_row, lens.subwell_column)
+        for lens in SWISSCI_MIDI_3_LENS.lenses
+    }
+    assert places == {"a": (0, 0), "c": (1, 0), "d": (1, 1)}
+    assert (SWISSCI_MIDI_3_LENS.subwell_rows, SWISSCI_MIDI_3_LENS.subwell_columns) == (
+        2, 2,
+    )
+    # The quarter with no lens in it is the reservoir, top right.
+    assert (0, 1) not in places.values()
+
+    two_well = {
+        lens.suffix: (lens.subwell_row, lens.subwell_column)
+        for lens in SWISSCI_MRC_2_WELL.lenses
+    }
+    assert two_well == {"a": (0, 1), "b": (1, 1)}
+    # One above the other, with the reservoir beside them.
+    assert len({column for _, column in two_well.values()}) == 1

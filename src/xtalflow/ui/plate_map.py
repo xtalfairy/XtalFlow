@@ -32,8 +32,21 @@ from PyQt5.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
 from xtalflow.domain.plate_format import PlateFormat
 from xtalflow.ui import theme
 
-CELL = 28
+# 34 rather than the 28 this was: a well of three subwells drawn in its own
+# quarters needs the room, or the gap inside a well is the gap between two
+# wells and the map stops reading as wells at all. The map is 456 px wide
+# against 384.
+CELL = 34
 GAP = 2
+# The marks sit in a box inside the cell, not out to its edge. Two subwells
+# one above the other are about as far apart as two in neighbouring wells,
+# so without this the eye stops grouping them by well and the map turns to
+# gravel - which is what a plate of three-subwell wells looked like.
+MARK_INSET = 3
+# How far under its own mark a picked subwell's line sits. Close, because a
+# subwell now has a mark below it as well as beside it: the line has to read
+# as belonging to the mark above it and not to the one under it.
+UNDERLINE_GAP = 1.5
 MARGIN_LEFT = 24
 MARGIN_TOP = 18
 # The chosen dot, in the corner where it cannot sit on the class glyph.
@@ -54,7 +67,8 @@ CHOSEN_GLYPH = "●"
 LEGEND = (
     f"One mark per subwell.   {CRYSTAL_GLYPH} crystal   {NO_CRYSTAL_GLYPH} no crystal   "
     f"{EMPTY_GLYPH} empty   {UNSCORED_GLYPH} not scored   "
-    f"underlined = positions placed in that subwell   shaded = reviewed"
+    f"underlined = positions placed in that subwell   shaded = reviewed\n"
+    f"Each mark sits where its subwell sits in the well."
 )
 
 
@@ -64,6 +78,11 @@ class DropMark:
 
     label: str = ""      # "crystal", "no crystal", "empty", or "" for not scored
     positions: int = 0   # positions placed in this drop
+    # Where the subwell sits in the well, as a place in a grid seen from
+    # above the plate. The format says; a and b of an MRC-2 are one above
+    # the other, a, c and d of a Midi-3 make a triangle.
+    row: int = 0
+    column: int = 0
 
 
 @dataclass(frozen=True)
@@ -255,22 +274,35 @@ class PlateMap(QWidget):
 
 
     def _paint_drop_marks(self, painter: QPainter, cell: WellCell, x: int, y: int) -> None:
-        """One mark per subwell, left to right in drop order.
+        """One mark per subwell, where the subwell sits in the well.
 
         The well used to show its best drop alone, so a well with a crystal
         in one of three drops and a well with a crystal in all three were
         drawn identically - and which drop it was lived only in the tooltip.
 
-        A mark is drawn rather than written. At three to a cell each one has
-        about nine pixels, and a font glyph at that size turns to mush while
-        a polygon stays the shape it is.
+        Then the marks were drawn in a row, left to right in drop order,
+        which asks the reader to remember that the left one is a, the middle
+        c and the right d. The subwells are not in a row on the plate: a, c
+        and d of a Midi-3 make a triangle, and the two of an MRC-2 are one
+        above the other on one side of the well. Drawn where they are, the
+        cell is a small picture of the well and the mark under the eye is
+        the subwell being looked at.
+
+        A mark is drawn rather than written. At nine pixels a font glyph
+        turns to mush while a polygon stays the shape it is.
         """
         drops = cell.drops or (DropMark(cell.label, cell.positions),)
-        slot = CELL / len(drops)
-        size = min(slot - 2.0, 11.0)
-        for position, drop in enumerate(drops):
-            centre_x = x + slot * (position + 0.5)
-            centre_y = y + CELL / 2.0
+        rows = max((drop.row for drop in drops), default=0) + 1
+        columns = max((drop.column for drop in drops), default=0) + 1
+        inner = CELL - 2 * MARK_INSET
+        slot_x = inner / columns
+        slot_y = inner / rows
+        # Room below each mark for the underline a picked subwell takes,
+        # which must stay inside that subwell's own quarter of the cell.
+        size = min(slot_x - 1.0, slot_y - 2.0 * UNDERLINE_GAP - 1.0, 11.0)
+        for drop in drops:
+            centre_x = x + MARK_INSET + slot_x * (drop.column + 0.5)
+            centre_y = y + MARK_INSET + slot_y * (drop.row + 0.5)
             self._paint_one_mark(painter, drop, cell.reviewed, centre_x, centre_y, size)
         painter.setBrush(Qt.NoBrush)
 
@@ -340,8 +372,8 @@ class PlateMap(QWidget):
             underline.setWidthF(1.8)
             painter.setPen(underline)
             painter.drawLine(
-                QPointF(centre_x - half, centre_y + half + 2.5),
-                QPointF(centre_x + half, centre_y + half + 2.5),
+                QPointF(centre_x - half, centre_y + half + UNDERLINE_GAP),
+                QPointF(centre_x + half, centre_y + half + UNDERLINE_GAP),
             )
 
 
@@ -436,8 +468,14 @@ def _cell_for(controller, plate_format, well_number, indices, scores, ranks):
         elif controller.session.is_reviewed(image):
             parts.append("reviewed")
         lines.append(f"{suffix}  {' · '.join(parts)}")
+        lens = _lens_of(plate_format, image)
         drops.append(
-            DropMark(scored.display_label if scored is not None else "", count)
+            DropMark(
+                scored.display_label if scored is not None else "",
+                count,
+                lens.subwell_row if lens is not None else 0,
+                lens.subwell_column if lens is not None else 0,
+            )
         )
     return WellCell(
         well_number=well_number,
@@ -467,6 +505,16 @@ def plate_map_cells(controller, scores, ranks) -> tuple[WellCell, ...]:
         _cell_for(controller, plate_format, well_number, indices, scores, ranks)
         for well_number, indices in sorted(wells_of(controller).items())
     )
+
+
+def _lens_of(plate_format, image):
+    """The format's account of this image's subwell, if it has one."""
+    if plate_format is None:
+        return None
+    try:
+        return plate_format.lens_for(image.drop_number)
+    except ValueError:
+        return None
 
 
 def controller_plate_format(controller):

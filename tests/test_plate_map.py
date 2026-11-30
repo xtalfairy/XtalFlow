@@ -492,3 +492,21 @@ def test_the_legend_is_one_paragraph(app) -> None:
     assert "where that subwell sits in the well" in LEGEND, (
         "the placement still has to be said; it is said in the first line"
     )
+
+
+def test_the_panel_asks_for_room_for_the_whole_plate_at_its_smallest(app) -> None:
+    """What stops the dock beside it taking the room is this number.
+
+    A dock is given its widget's minimum before anything else gets a share,
+    so the panel has to ask for eight rows at the smallest readable cell.
+    Putting the panel in a scroll area took that number away - a scroll area
+    can always scroll, so its minimum is tiny - and the map was left 130 px
+    on the instrument: the column header and the top half of row A.
+    """
+    panel = PlateMapPanel()
+    panel.show_plate("Plate map", SWISSCI_MIDI_3_LENS, (_cell(1, label="crystal"),))
+    rows = SWISSCI_MIDI_3_LENS.rows
+    whole_plate = MARGIN_TOP + rows * (CELL_MIN + GAP)
+
+    assert panel.map.minimumSizeHint().height() == whole_plate
+    assert panel.minimumSizeHint().height() > whole_plate, "the legend as well"

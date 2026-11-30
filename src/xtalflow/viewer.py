@@ -39,7 +39,6 @@ from PyQt5.QtWidgets import (
     QCheckBox,
     QDockWidget,
     QDialog,
-    QFrame,
     QHeaderView,
     QHBoxLayout,
     QInputDialog,
@@ -50,7 +49,6 @@ from PyQt5.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QShortcut,
     QSpinBox,
     QStyle,
@@ -1722,17 +1720,15 @@ class ViewerWindow(QMainWindow):
         self.plate_map_dock.setAllowedAreas(
             Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea
         )
-        # In a scroll area, for the dock too short to hold a readable map.
-        # The cells shrink to fit the room there is, but only down to the
-        # size below which the four quarters of a well cannot be told apart
-        # by eye; shorter than that, the choice is between a map nobody can
-        # read and one you have to scroll, and scrolling is the one you can
-        # see. With the dock at its ordinary height nothing scrolls.
-        scroller = QScrollArea()
-        scroller.setWidgetResizable(True)
-        scroller.setFrameShape(QFrame.NoFrame)
-        scroller.setWidget(self.plate_map_panel)
-        self.plate_map_dock.setWidget(scroller)
+        # Straight into the dock, and not into a scroll area. A scroll area
+        # can always scroll, so its minimum is tiny: putting the panel in
+        # one took the dock's smallest width from 456 px to 69 and its
+        # height with it, and the dock beside it took the room - the map was
+        # left 130 px, which is the column header and the top half of row A.
+        # Scrolling what is too small to read is not better than saying it
+        # does not fit; what keeps the map whole is the panel's own minimum,
+        # which is eight rows at the smallest readable cell.
+        self.plate_map_dock.setWidget(self.plate_map_panel)
         self.addDockWidget(Qt.RightDockWidgetArea, self.plate_map_dock)
         self.plate_map_dock.hide()
 

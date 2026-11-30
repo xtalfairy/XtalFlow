@@ -115,6 +115,24 @@ class WellCalibrationService:
                 return stored
         return None
 
+    def decision_for(self, image: CrystalImage) -> ImageCalibration | None:
+        """Any boundary stored for this image, whatever lens it was drawn for.
+
+        ``held`` answers for this service's lens and nothing else, which is
+        right for showing a boundary: a 2.8 mm circle is not an answer about
+        a 2.77 mm lens. It is wrong for asking whether anybody has decided,
+        because the row is keyed by image alone and writing to it replaces
+        whatever is there. An image set whose plate format was changed has
+        rows of the old lens's diameter, and a hand-drawn boundary among
+        them was measurably taken back by a detection of the new one.
+        """
+        cached = self._cache.get(image.image_key)
+        if cached is not None:
+            return cached
+        if self.store is not None:
+            return self.store.load_calibration(image.image_key)
+        return None
+
     def refusal_for(self, image: CrystalImage) -> str | None:
         """Why detection refused this image before, if it did."""
         return self._refusals.get(image.image_key)

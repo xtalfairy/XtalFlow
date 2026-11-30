@@ -306,9 +306,10 @@ class ViewerWindow(QMainWindow):
         self._closing = False
         # is recent the worker stands down: see WALK_IS_RACING_SECONDS.
         self._walk_detected_at = 0.0
-        # How long the walk took to come from the detection before that,
-        # which is what says whether it is going at full speed.
-        self._walk_detection_gap = float("inf")
+        # When the walk last arrived at an image, and how long it took to
+        # get there, which is what says whether it is going at full speed.
+        self._walk_stepped_at = 0.0
+        self._walk_step_gap = float("inf")
         self._calibration_prefetch_restart = QTimer(self)
         self._calibration_prefetch_restart.setSingleShot(True)
         self._calibration_prefetch_restart.setInterval(
@@ -1464,9 +1465,10 @@ class ViewerWindow(QMainWindow):
         self._crystal_scoring_text = ""
         self._plate_map_drawn = False
         self._plate_map_marked_well = None
-        # A plate nothing has been detected on yet: the worker starts at once.
+        # A plate nothing has been walked on yet: the worker starts at once.
         self._walk_detected_at = 0.0
-        self._walk_detection_gap = float("inf")
+        self._walk_stepped_at = 0.0
+        self._walk_step_gap = float("inf")
         self._crystal_failed_set = None
         # The services write through the store of one image set, so they go
         # with it, and so does any detection still running for it.
@@ -2417,11 +2419,18 @@ class ViewerWindow(QMainWindow):
         if self.controller is None or self.calibration_service is None:
             return
         held = self.calibration_service.held(self.controller.current_image)
+        now = time.monotonic()
+        if not force_detection:
+            # Every image the walk arrives at, whether it had to detect one
+            # or not. The pace of a walk is how fast it steps; counting only
+            # the steps that detected made a walk at full speed over a plate
+            # the worker had got ahead of look like somebody browsing, and
+            # let the worker back in one image in front of it.
+            self._walk_step_gap = now - self._walk_stepped_at
+            self._walk_stepped_at = now
         if held is None and not force_detection:
             # About to detect on this thread, or take what the worker has:
             # either way the worker must not be racing the walk from here.
-            now = time.monotonic()
-            self._walk_detection_gap = now - self._walk_detected_at
             self._walk_detected_at = now
             self._calibration_prefetch_restart.start()
         if self._calibration_prefetch_busy and not force_detection:
@@ -2851,7 +2860,7 @@ class ViewerWindow(QMainWindow):
         two detections says which it is - a walk at full speed cannot step
         faster than it detects.
         """
-        if self._walk_detection_gap >= WALK_AT_FULL_SPEED_SECONDS:
+        if self._walk_step_gap >= WALK_AT_FULL_SPEED_SECONDS:
             return False
         return time.monotonic() - self._walk_detected_at < WALK_IS_RACING_SECONDS
 
@@ -2904,7 +2913,7 @@ class ViewerWindow(QMainWindow):
             lens = plate_format.lens_for(found.image.drop_number)
             service = self._calibration_service_for(lens.physical_diameter_mm)
             try:
-                if service.held(found.image) is not None:
+                if service.decision_for(found.image) is not None:
                     # Decided on this thread while the worker was working on
                     # it. The worker is here to answer for images nobody has
                     # an answer for; writing its detection in now would take
@@ -3409,7 +3418,6 @@ class ViewerWindow(QMainWindow):
         # notices the worker let go. What it must not do now is touch the
         # database: see _take_prefetched_calibrations.
         self._calibration_prefetch_stop = True
-        self._closing = True
         self._calibration_prefetch_restart.stop()
         for editor in tuple(self.experiments._editors.values()):
             self.experiments._leave_experiment(editor)
@@ -3433,6 +3441,13 @@ class ViewerWindow(QMainWindow):
                     event.ignore()
                     return
                 break
+        # Only here, and not at the top: the save above can end in Cancel,
+        # which leaves the window open and its database fine. Set early and
+        # never cleared, one cancelled close turned detecting ahead off for
+        # the rest of the session, silently - every plate opened after it
+        # started a worker, had its answers thrown away 200 ms later, and
+        # paid the full tenth of a second again at every step of the walk.
+        self._closing = True
         if self.review_store is not None:
             self.review_store.close()
         super().closeEvent(event)

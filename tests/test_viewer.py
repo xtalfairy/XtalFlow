@@ -8317,7 +8317,7 @@ def test_the_worker_stands_down_while_the_walk_is_detecting_for_itself(
     # the worker took ten detected steps to get ahead of a walk at 0.7 s a
     # step on the instrument, where it had taken three.
     window._walk_detected_at = time.monotonic()
-    window._walk_detection_gap = WALK_AT_FULL_SPEED_SECONDS + 0.01
+    window._walk_step_gap = WALK_AT_FULL_SPEED_SECONDS + 0.01
     assert not window._walk_is_racing(), "a walk at a person's pace is not racing"
     window.close()
     app.processEvents()
@@ -8554,5 +8554,70 @@ def test_the_worker_does_not_take_back_a_boundary_decided_while_it_worked(
     window._take_prefetched_calibrations()
 
     assert window.calibration_service.held(image) == confirmed
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_walks_pace_decides_whether_a_worker_starts_at_all(
+    tmp_path: Path,
+) -> None:
+    """Whether a worker runs, not what the predicate returns.
+
+    The test beside this one walks a plate the worker has already detected,
+    so the walk never detects anything and nothing stands down: the stand-
+    down could be deleted outright and it would still pass. What the rule
+    decides is whether a thread starts, so start from a plate with nothing
+    decided and ask for one at each pace.
+
+    A walk at full speed steps as fast as it detects, about a seventh of a
+    second; a person looking at each well leaves most of each step idle, and
+    a worker held off through those never gets ahead at all.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    detector = _CountingWellDetector()
+    window.well_detector = detector
+    # Both doors held shut while the plate opens, or the worker detects the
+    # whole of it here and there is nothing left for the test to ask for.
+    # The instance attribute shadows the two direct calls; the timer was
+    # connected to the bound method in __init__ and does not see it.
+    window._prefetch_calibrations_when_free = lambda: None
+    window._calibration_prefetch_restart.stop()
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    app.processEvents()
+    assert not window._calibration_prefetch_busy, "nothing has been detected ahead"
+    ask = type(window)._prefetch_calibrations_when_free
+
+    def walking_at(gap: float, seconds: float = 0.4) -> None:
+        """Keep a walk going at this pace, and give the worker its chance.
+
+        The worker is not stopped from starting - it is told between images
+        whether the walk is going faster than it can help, which is a thing
+        it asks again at every image.
+        """
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            window._walk_detected_at = window._walk_stepped_at = time.monotonic()
+            window._walk_step_gap = gap
+            QTest.qWait(20)
+
+    detector.asked.clear()
+    window._walk_detected_at = window._walk_stepped_at = time.monotonic()
+    window._walk_step_gap = 0.14
+    ask(window)
+    walking_at(0.14)
+
+    assert detector.asked == [], "it detected alongside a walk at full speed"
+
+    # The same walk, at the pace of somebody looking at the wells. Nothing
+    # is asked for again: the worker is still there, asking at each image.
+    walking_at(0.7)
+
+    assert detector.asked, "a person's step leaves a core free and it went unused"
     window.close()
     app.processEvents()

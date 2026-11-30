@@ -62,8 +62,27 @@ def _no_worker_outlives_its_test():
             continue
         widget._calibration_prefetch_stop = True
         widget._crystal_stop_scoring = True
+        widget._closing = True
+        # The timers as well as the threads, and before them: a poll left
+        # running fires inside the NEXT test and writes this one's answers
+        # into this one's database, which pytest is about to delete; and the
+        # restart timer, left armed, starts a brand new worker and clears
+        # the stop flag that was just set. Named rather than swept, so that
+        # a timer added later is a name error here and not a quiet leak.
+        for timer in (
+            "_calibration_prefetch_poll",
+            "_calibration_prefetch_restart",
+            "_crystal_scoring_timer",
+            "_share_check_timer",
+        ):
+            held = getattr(widget, timer, None)
+            if held is not None:
+                held.stop()
         workers.append(getattr(widget, "_calibration_prefetch_worker", None))
-        workers.append(getattr(widget, "_crystal_scoring_worker", None))
+        # Scoring's thread is kept in a local that only its poll lambda
+        # holds, so there is nothing here to join: the flag above stops it
+        # between images, and its poll is stopped with the others.
+        workers.append(getattr(widget, "_share_worker", None))
     for worker in workers:
         if worker is not None and worker.is_alive():
             # One image's detection is about a seventh of a second, and the

@@ -110,6 +110,18 @@ class PlateMap(QWidget):
         self.updateGeometry()
         self.update()
 
+    def update_wells(self, cells) -> None:
+        """Put these wells' cells in place of the ones held, and repaint.
+
+        For a change that is known to touch named wells only. The painting
+        is the same either way; what this saves is building a cell, with a
+        tooltip line per image, for every well of the plate.
+        """
+        for cell in cells:
+            if cell is not None:
+                self._cells[cell.well_number] = cell
+        self.update()
+
     def set_current_well(self, well_number: int | None) -> None:
         if well_number != self._current_well:
             self._current_well = well_number
@@ -364,9 +376,80 @@ class PlateMapPanel(QWidget):
         self.heading_label.setText(heading)
         self.map.show_plate(plate_format, cells, current_well)
 
+    def update_wells(self, cells, current_well=None) -> None:
+        """Redraw named wells and move the marker, leaving the rest as drawn."""
+        self.map.update_wells(cells)
+        self.map.set_current_well(current_well)
+
     def show_status(self, text: str) -> None:
         self.status_label.setText(text)
         self.status_label.setVisible(bool(text))
+
+
+def wells_of(controller) -> dict[int, list[int]]:
+    """Each well's image indices, in the order the plate holds them."""
+    by_well: dict[int, list[int]] = {}
+    for index, image in enumerate(controller.plate.images):
+        by_well.setdefault(image.well_number, []).append(index)
+    return by_well
+
+
+def plate_map_cell(controller, well_number: int, scores, ranks) -> WellCell | None:
+    """One well's cell, for when only that well has changed.
+
+    A walk step changes two cells - the well arrived at and the one left
+    behind, which the step may have marked reviewed - and a click changes
+    one. Building all ninety-six writes a tooltip for every image of the
+    plate, which on the instrument put 20-35 ms on every step and click
+    while the map was open.
+    """
+    indices = wells_of(controller).get(well_number)
+    if not indices:
+        return None
+    return _cell_for(
+        controller, controller_plate_format(controller), well_number, indices,
+        scores, ranks,
+    )
+
+
+def _cell_for(controller, plate_format, well_number, indices, scores, ranks):
+    images = [controller.plate.images[index] for index in indices]
+    best_position = max(
+        range(len(images)),
+        key=lambda position: (
+            scores[images[position].image_key].crystal_probability
+            if images[position].image_key in scores else -1.0
+        ),
+    )
+    best = images[best_position]
+    score = scores.get(best.image_key)
+    positions = sum(controller.session.target_count_for(image) for image in images)
+    lines = []
+    drops = []
+    for image in images:
+        suffix = _drop_suffix(plate_format, image)
+        scored = scores.get(image.image_key)
+        parts = [scored.display_label] if scored is not None else ["not scored"]
+        count = controller.session.target_count_for(image)
+        if count:
+            parts.append(f"{count} position{'' if count == 1 else 's'}")
+        elif controller.session.is_reviewed(image):
+            parts.append("reviewed")
+        lines.append(f"{suffix}  {' · '.join(parts)}")
+        drops.append(
+            DropMark(scored.display_label if scored is not None else "", count)
+        )
+    return WellCell(
+        well_number=well_number,
+        address=_well_address(plate_format, best),
+        label=score.display_label if score is not None else "",
+        rank=ranks.get(best.image_key),
+        positions=positions,
+        reviewed=all(controller.session.is_reviewed(image) for image in images),
+        detail="\n".join(lines),
+        image_index=indices[best_position],
+        drops=tuple(drops),
+    )
 
 
 def plate_map_cells(controller, scores, ranks) -> tuple[WellCell, ...]:
@@ -380,52 +463,10 @@ def plate_map_cells(controller, scores, ranks) -> tuple[WellCell, ...]:
     tested without a screen.
     """
     plate_format = controller_plate_format(controller)
-    by_well: dict[int, list[int]] = {}
-    for index, image in enumerate(controller.plate.images):
-        by_well.setdefault(image.well_number, []).append(index)
-
-    cells = []
-    for well_number, indices in sorted(by_well.items()):
-        images = [controller.plate.images[index] for index in indices]
-        best_position = max(
-            range(len(images)),
-            key=lambda position: (
-                scores[images[position].image_key].crystal_probability
-                if images[position].image_key in scores else -1.0
-            ),
-        )
-        best = images[best_position]
-        score = scores.get(best.image_key)
-        positions = sum(controller.session.target_count_for(image) for image in images)
-        lines = []
-        drops = []
-        for image in images:
-            suffix = _drop_suffix(plate_format, image)
-            scored = scores.get(image.image_key)
-            parts = [scored.display_label] if scored is not None else ["not scored"]
-            count = controller.session.target_count_for(image)
-            if count:
-                parts.append(f"{count} position{'' if count == 1 else 's'}")
-            elif controller.session.is_reviewed(image):
-                parts.append("reviewed")
-            lines.append(f"{suffix}  {' · '.join(parts)}")
-            drops.append(
-                DropMark(scored.display_label if scored is not None else "", count)
-            )
-        cells.append(
-            WellCell(
-                well_number=well_number,
-                address=_well_address(plate_format, best),
-                label=score.display_label if score is not None else "",
-                rank=ranks.get(best.image_key),
-                positions=positions,
-                reviewed=all(controller.session.is_reviewed(image) for image in images),
-                detail="\n".join(lines),
-                image_index=indices[best_position],
-                drops=tuple(drops),
-            )
-        )
-    return tuple(cells)
+    return tuple(
+        _cell_for(controller, plate_format, well_number, indices, scores, ranks)
+        for well_number, indices in sorted(wells_of(controller).items())
+    )
 
 
 def controller_plate_format(controller):

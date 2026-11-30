@@ -73,6 +73,7 @@ from xtalflow.viewer import (
     ViewerWindow,
 )
 from xtalflow.viewer import main
+from xtalflow import viewer as viewer_module
 from xtalflow.settings import DEFAULT_SETTINGS, standard_instruments
 from xtalflow.infrastructure.user_preferences import JsonUserPreferencesStore
 from xtalflow.domain.plan_lifecycle import PlanningDraft
@@ -8307,5 +8308,193 @@ def test_the_worker_stands_down_while_the_walk_is_detecting_for_itself(
     # a crystal rather than a wait anybody would notice.
     window._walk_detected_at -= WALK_IS_RACING_SECONDS + 0.1
     assert not window._walk_is_racing()
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_wells_dock_does_not_ask_the_share_where_its_paths_lead(
+    tmp_path: Path,
+) -> None:
+    """One lstat per folder of the path, per row, at every refresh.
+
+    The tooltip showed ``path.resolve()``, and resolving walks the path a
+    component at a time. Profiled on the instrument at 646 rows, thirteen
+    actions: 11641 calls and 116410 lstat calls, 2.21 s of 4.1 s - and that
+    was against a local copy with a warm cache. Over the share each one is
+    a round trip. The path as the plate was read is where the image is.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    window.load_plate("1070", SWISSCI_MIDI_3_LENS)
+    window._calibration_prefetch_stop = True
+    window.show()
+    window.target_summary_dock.show()
+    app.processEvents()
+    window._handle_image_click(600, 500, Qt.LeftButton)
+    assert window.target_summary_table.rowCount() == 1
+
+    resolved = []
+    original = Path.resolve
+
+    def spy(self, *args, **kwargs):
+        resolved.append(self)
+        return original(self, *args, **kwargs)
+
+    Path.resolve = spy
+    try:
+        window._refresh_target_summary()
+    finally:
+        Path.resolve = original
+
+    assert resolved == []
+    # The row is the well that was clicked, which the walk has moved on from.
+    table = window.target_summary_table
+    image_key = table.item(0, 0).data(Qt.UserRole + 1)
+    clicked = next(
+        image for image in window.controller.plate.images
+        if image.image_key == image_key
+    )
+    assert str(clicked.path) in table.item(0, 0).toolTip()
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_a_boundary_already_held_does_not_fill_the_dock_again(
+    tmp_path: Path,
+) -> None:
+    """A boundary the dock does not show does not send it to the database.
+
+    Filling the dock reads every selected well of the experiment and writes
+    a row for each. It ran at every image the walk stepped onto - whether
+    the boundary was already decided, and whether or not that image had any
+    position on it to be a row at all. On the instrument at 646 rows a walk
+    step cost 215-271 ms against 26-37 ms with the dock closed.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    window.load_plate("1070", SWISSCI_MIDI_3_LENS)
+    window._calibration_prefetch_stop = True
+    window.show()
+    window.target_summary_dock.show()
+    app.processEvents()
+    clicked = window.controller.current_image
+    window._handle_image_click(600, 500, Qt.LeftButton)
+
+    # The click placed a position and the walk moved on. This image, the one
+    # it moved to, has its boundary decided and nothing selected on it.
+    first = window.controller.current_image
+    window._load_current_calibration()
+    assert window.calibration_service.held(first) is not None, "nothing to hold"
+
+    refills = []
+    original = window._refresh_target_summary
+
+    def spy():
+        refills.append(True)
+        original()
+
+    window._refresh_target_summary = spy
+    window._load_current_calibration()
+    assert refills == [], "the boundary held was the boundary found"
+
+    # Nor does deciding one on an image with no position on it: an image
+    # with nothing selected is no row in the dock either way.
+    controller = window.controller
+    next_image = controller.plate.images[controller.image_index + 1]
+    assert window.calibration_service.held(next_image) is None
+    window.show_next()
+    app.processEvents()
+    assert not controller.current_targets, "this image was meant to be empty"
+    assert refills == [], "an empty well is in no row of the dock"
+
+    # A boundary that moves under a well that does hold positions is a
+    # change the dock has to show.
+    controller.move_to(controller.plate.images.index(clicked))
+    window._show_current_image()
+    assert controller.current_targets, "this is the well that was clicked"
+    refills.clear()
+    window._load_current_calibration(force_detection=True)
+    assert refills, "the well this moved under is a row in the dock"
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_plate_map_redraws_the_wells_that_changed_and_says_the_same(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Drawing it in parts has to leave it as drawing it whole would.
+
+    Every step and click rebuilt all ninety-six cells, each with a tooltip
+    line per image of the plate: 20-35 ms on the instrument, every time,
+    for a map in which at most two cells had changed. A step changes the
+    well arrived at and the one left behind, which it may have marked
+    reviewed; a click changes the well clicked in.
+
+    So what this pins is not the saving but the agreement: after a walk and
+    clicks drawn in parts, every cell is the cell a full rebuild gives.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    window._calibration_prefetch_stop = True
+    window.show()
+    window.plate_map_dock.show()
+    app.processEvents()
+    # What the dock becoming visible does; offscreen it does not always
+    # reach the signal.
+    window._refresh_plate_map()
+    assert window.plate_map_panel.map._cells, "the map was never drawn"
+
+    rebuilds = []
+    original = viewer_module.plate_map_cells
+
+    def spy(controller, scores, ranks):
+        rebuilds.append(True)
+        return original(controller, scores, ranks)
+
+    monkeypatch.setattr(viewer_module, "plate_map_cells", spy)
+
+    for _ in range(4):
+        window.show_next()
+        app.processEvents()
+        window._handle_image_click(600, 500, Qt.LeftButton)
+        app.processEvents()
+    assert rebuilds == [], "the map was rebuilt whole on a step or a click"
+    assert window.plate_map_panel.map._current_well == (
+        window.controller.current_image.well_number
+    )
+
+    drawn = dict(window.plate_map_panel.map._cells)
+    window._refresh_plate_map()
+    assert drawn == dict(window.plate_map_panel.map._cells)
+
+    # Removing positions can touch wells anywhere, so that redraws the map
+    # whole - and the map has to stop showing what was removed.
+    window.target_summary_dock.show()
+    app.processEvents()
+    window.target_summary_table.selectAll()
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes
+    )
+    rebuilds.clear()
+    window._remove_selected_targets()
+    app.processEvents()
+    assert rebuilds, "the map kept the positions that were removed"
+    assert not any(cell.positions for cell in window.plate_map_panel.map._cells.values())
     window.close()
     app.processEvents()

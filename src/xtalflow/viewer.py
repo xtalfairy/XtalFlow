@@ -128,7 +128,7 @@ from xtalflow.infrastructure.crystal_scorer import (
     CrystalModelUnavailable,
     OnnxCrystalScorer,
 )
-from xtalflow.ui.plate_map import PlateMapPanel, plate_map_cells
+from xtalflow.ui.plate_map import PlateMapPanel, plate_map_cell, plate_map_cells
 from xtalflow.ui.review_widgets import (
     ImageCanvas,
     ImagePathStatusLabel,
@@ -260,6 +260,10 @@ class ViewerWindow(QMainWindow):
         # What the crystal classifier said about the open image set, if there
         # is a model at all. Empty is the ordinary state at a site with none.
         self._crystal_scores: dict = {}
+        # The map is redrawn in parts, so it has to have been drawn whole
+        # first - and for this plate, not the one before it.
+        self._plate_map_drawn = False
+        self._plate_map_marked_well: int | None = None
         self._crystal_scoring = None
         self._crystal_model_failed = False
         self._crystal_scoring_busy = False
@@ -1441,6 +1445,8 @@ class ViewerWindow(QMainWindow):
         self._crystal_stop_scoring = True
         self._crystal_scores = {}
         self._crystal_scoring_text = ""
+        self._plate_map_drawn = False
+        self._plate_map_marked_well = None
         self._crystal_failed_set = None
         # The services write through the store of one image set, so they go
         # with it, and so does any detection still running for it.
@@ -1704,8 +1710,46 @@ class ViewerWindow(QMainWindow):
             self._show_current_image()
         self._refresh_plate_map()
 
+    def _plate_map_ranks(self) -> dict[str, int]:
+        if not self._crystal_scores:
+            return {}
+        return {
+            self.controller.plate.images[index].image_key: place + 1
+            for place, index in enumerate(self.controller.walk_order)
+        }
+
+    def _redraw_plate_map_wells(self, *well_numbers: int) -> None:
+        """Redraw these wells and move the marker; leave the rest as drawn.
+
+        For the two changes that happen over and over: a walk step, which
+        can mark the well left behind reviewed and moves the marker to the
+        well arrived at, and a click, which changes the count of positions
+        in one well. Building every cell writes a tooltip line for every
+        image of the plate - 20-35 ms on the instrument, at every step and
+        every click, for a map in which two cells had changed.
+        """
+        if not hasattr(self, "plate_map_panel"):
+            return
+        if self.controller is None or not self.plate_map_dock.isVisible():
+            return
+        if not self._plate_map_drawn:
+            # Nothing to redraw parts of yet; the dock becoming visible draws
+            # the whole map.
+            self._refresh_plate_map()
+            return
+        scores, ranks = self._crystal_scores, self._plate_map_ranks()
+        self.plate_map_panel.update_wells(
+            tuple(
+                plate_map_cell(self.controller, well_number, scores, ranks)
+                for well_number in dict.fromkeys(
+                    number for number in well_numbers if number is not None
+                )
+            ),
+            self.controller.current_image.well_number,
+        )
+
     def _refresh_plate_map(self) -> None:
-        """Redraw the map from what is known now; cheap enough to do on a move."""
+        """Redraw the map whole, for a change that can have touched any well."""
         if not hasattr(self, "plate_map_panel"):
             return
         if self.controller is None or not self.plate_map_dock.isVisible():
@@ -1717,6 +1761,7 @@ class ViewerWindow(QMainWindow):
             for place, index in enumerate(self.controller.walk_order)
         } if self._crystal_scores else {}
         cells = plate_map_cells(self.controller, self._crystal_scores, ranks)
+        self._plate_map_drawn = True
         self.plate_map_panel.show_plate(
             f"Plate {plate.plate_code} · {len(cells)} wells · {len(plate.images)} images",
             self._active_plate_format(),
@@ -1903,7 +1948,7 @@ class ViewerWindow(QMainWindow):
                     tooltip = (
                         f"Well boundary: {boundary}\n"
                         f"{counted(len(well.targets), 'soaking position')}\n"
-                        f"{well.image.path.resolve()}"
+                        f"{well.image.path}"
                     )
                     for column, value in enumerate(values):
                         item = QTableWidgetItem(value)
@@ -2046,6 +2091,9 @@ class ViewerWindow(QMainWindow):
             )
         self._refresh_target_summary()
         self._update_review_summary()
+        # Whole, because the rows removed can be wells anywhere on the plate -
+        # and the map showed their positions still placed until now.
+        self._refresh_plate_map()
         self.image_set_model.refresh_counts()
         self.status_message_label.show_message(
             f"Removed {removed} target(s)", 3000
@@ -2163,7 +2211,10 @@ class ViewerWindow(QMainWindow):
     def _show_current_image(self) -> None:
         if self.controller is None:
             return
-        self._refresh_plate_map()
+        self._redraw_plate_map_wells(
+            self._plate_map_marked_well, self.controller.current_image.well_number
+        )
+        self._plate_map_marked_well = self.controller.current_image.well_number
         image = self.controller.current_image
         self.image_path_status.set_image_path(image.path)
         pixmap = QPixmap(str(image.path))
@@ -2280,7 +2331,7 @@ class ViewerWindow(QMainWindow):
         else:
             return
         self.image_canvas.set_targets(self.controller.current_targets)
-        self._refresh_plate_map()
+        self._redraw_plate_map_wells(self.controller.current_image.well_number)
         self._update_review_summary()
         if self.controller.has_unsaved_changes:
             self._set_save_status("unsaved")
@@ -2393,7 +2444,41 @@ class ViewerWindow(QMainWindow):
         self.current_calibration = calibration
         self.image_canvas.set_calibration(calibration)
         self._show_calibration_status(calibration)
-        self._calibration_changed()
+        if calibration != held and self._current_well_is_shown_elsewhere():
+            # The walk comes through here at every image, and what follows
+            # reads every selected well of the experiment out of the database
+            # and fills the dock with it again. Measured on the instrument at
+            # 646 rows in the dock, a walk step was 215-271 ms and a click
+            # 389-450 ms, against 26-37 ms with the dock closed.
+            self._calibration_changed()
+
+    def _current_well_is_shown_elsewhere(self) -> bool:
+        """Whether this image's boundary appears anywhere but the panels here.
+
+        The dock holds one row per well that has soaking positions, and the
+        experiment's steps count the wells that need attention the same way.
+        An image with no position on it is in neither, so a boundary decided
+        or confirmed on it moves nothing there - and the walk decides one at
+        every image it steps onto, the great majority of them empty.
+        """
+        return bool(self.controller is not None and self.controller.current_targets)
+
+    def _show_current_boundary(self, moved: bool) -> None:
+        """Redraw the boundary panels for a calibration already in hand.
+
+        Apart from _load_current_calibration, which is the walk's way in and
+        has to decide a boundary for the image it arrives at. Confirming one,
+        drawing one by hand or putting one back has the answer already, and
+        going back through the walk's path to get the panels redrawn is what
+        made that path refill the dock whether anything had moved or not.
+
+        ``moved`` says whether which wells are ready can have changed, which
+        is what sends the dock and the experiment's steps to the database.
+        """
+        self.image_canvas.set_calibration(self.current_calibration)
+        self._show_calibration_status(self.current_calibration)
+        if moved and self._current_well_is_shown_elsewhere():
+            self._calibration_changed()
 
     def _calibration_changed(self) -> None:
         """A boundary moved or was confirmed, so which wells are ready moved too.
@@ -3060,8 +3145,7 @@ class ViewerWindow(QMainWindow):
         except ReviewPersistenceError as error:
             self._show_persistence_error(error)
             return
-        self.image_canvas.set_calibration(self.current_calibration)
-        self._load_current_calibration()
+        self._show_current_boundary(moved=True)
         if self._advance_once_confirmed:
             self._advance_once_confirmed = False
             left = self._current_well_address or "this well"
@@ -3106,15 +3190,13 @@ class ViewerWindow(QMainWindow):
         self._manual_calibration_points = None
         self.image_canvas.set_calibration_points(())
         self.current_calibration = calibration
-        self.image_canvas.set_calibration(calibration)
-        self._load_current_calibration()
+        self._show_current_boundary(moved=True)
 
     def _cancel_manual_calibration(self) -> None:
         self._manual_calibration_points = None
         self.image_canvas.set_calibration_points(())
         if self.current_calibration is not None:
-            self.image_canvas.set_calibration(self.current_calibration)
-            self._load_current_calibration()
+            self._show_current_boundary(moved=False)
 
     def _change_auto_advance_target_count(self, count: int) -> None:
         preferences = replace(

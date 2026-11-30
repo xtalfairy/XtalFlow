@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from xtalflow.infrastructure import rmserver
 from xtalflow.infrastructure import (
     ImageSourceUnavailable,
     InvalidPlateCodeError,
@@ -229,16 +230,52 @@ def test_a_missing_image_root_is_the_share_not_the_plate(tmp_path: Path) -> None
 @pytest.mark.requires_rmserver_fixture
 @requires_real_fixture
 def test_a_share_that_drops_mid_read_is_reported_as_the_share(monkeypatch) -> None:
+    """Whatever reads the folders, a share that goes away says so.
+
+    Patched at os.scandir, which is what reads them: an entry that knows
+    whether it is a file or a folder comes from the same read that found it,
+    and over the share that saved 386 calls out of 483 on one plate.
+    """
     repository = RockMakerImageRepository(FIXTURE_ROOT)
     down = OSError(112, "Host is down")
 
-    def drop(self):
+    def drop(directory):
         raise down
 
-    monkeypatch.setattr(Path, "iterdir", drop)
+    monkeypatch.setattr(rmserver.os, "scandir", drop)
 
     with pytest.raises(ImageSourceUnavailable) as raised:
         repository.available_batches("1070")
 
     assert "Host is down" in str(raised.value)
     assert raised.value.__cause__ is down
+
+
+@pytest.mark.requires_rmserver_fixture
+@requires_real_fixture
+def test_a_folder_is_read_once_and_not_asked_about_again() -> None:
+    """One plate used to cost 97 folder reads and 386 further calls.
+
+    Over the beamline's share each of those is a packet and a wait, and
+    every refresh of the Selected wells dock loaded the plate of every image
+    set in the workspace. The folder reads are the work; what an entry is
+    comes free with them.
+    """
+    asked = {"stat": 0}
+    original = Path.stat
+
+    def counting_stat(self, *args, **kwargs):
+        asked["stat"] += 1
+        return original(self, *args, **kwargs)
+
+    repository = RockMakerImageRepository(FIXTURE_ROOT)
+    Path.stat = counting_stat
+    try:
+        plate = repository.load_plate_batch("2070", 14122, "profileID_1")
+    finally:
+        Path.stat = original
+
+    assert len(plate.images) == 192
+    # One per well for the profile folder, and the batch folder itself. The
+    # 192 images and the 96 well folders are not asked about at all.
+    assert asked["stat"] <= 100, f"{asked['stat']} calls for 192 images"

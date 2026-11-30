@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -73,10 +74,23 @@ class RockMakerImageRepository:
         self.require_network_mount = require_network_mount
         self.mount_table = mount_table
 
-    def _entries(self, directory: Path) -> tuple[Path, ...]:
-        """A folder's contents; a share that drops mid-read says so."""
+    def _entries(self, directory) -> tuple[os.DirEntry, ...]:
+        """A folder's contents; a share that drops mid-read says so.
+
+        scandir rather than iterdir because of what it hands back: an entry
+        that already knows whether it is a file or a folder, from the same
+        read that found it. Asking a Path the same question is a separate
+        trip to the filesystem, and over the beamline's share every trip is
+        a packet and a wait. Loading one plate asked 97 folders for their
+        contents and then made 386 further calls to ask what the entries
+        were; the folder reads are the work, and the rest is now free.
+
+        Takes a Path or an entry from another listing: an entry carries its
+        own path, which is what lets a batch folder found here be read here.
+        """
         try:
-            return tuple(directory.iterdir())
+            with os.scandir(directory) as entries:
+                return tuple(entries)
         except OSError as error:
             raise ImageSourceUnavailable(self.root, str(error)) from error
 
@@ -206,7 +220,7 @@ class RockMakerImageRepository:
         self,
         plate_code: str,
         batch_id: int,
-        batch_dir: Path,
+        batch_dir,
         profile: str,
     ) -> tuple[CrystalImage, ...]:
         selected: dict[tuple[int, int], tuple[int, Path]] = {}
@@ -216,7 +230,7 @@ class RockMakerImageRepository:
             if not well_match or not well_dir.is_dir():
                 continue
             well_number = int(well_match.group(1))
-            profile_dir = well_dir / profile
+            profile_dir = Path(well_dir) / profile
             if not profile_dir.is_dir():
                 continue
 
@@ -229,8 +243,10 @@ class RockMakerImageRepository:
                 revision = int(revision_match.group(1)) if revision_match else -1
                 key = (well_number, drop_number)
                 current = selected.get(key)
-                if current is None or (revision, image_path.name) > (current[0], current[1].name):
-                    selected[key] = (revision, image_path)
+                if current is None or (revision, image_path.name) > (
+                    current[0], current[1].name
+                ):
+                    selected[key] = (revision, Path(image_path))
 
         return tuple(
             CrystalImage(

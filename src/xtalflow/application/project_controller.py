@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
+import time
 from typing import Protocol
 
 from xtalflow.domain import (
@@ -138,6 +139,15 @@ class ImageRepositoryPort(Protocol):
     ) -> PlateImages: ...
 
 
+# How long a reading of a plate's images stands as the plate as it is.
+# Opening an image set reads it off the share, because a batch still being
+# imaged gains images while the window is open. But one reading is 97 folder
+# reads and 98 further calls, each a packet and a wait over the share, and
+# comparing two plates by switching between them paid for the whole of both
+# at every switch - seconds at a time, with nothing changed in between.
+PLATE_LISTING_IS_FRESH_SECONDS = 60.0
+
+
 class ProjectController:
     """Manage project image-set membership and the active plate review."""
 
@@ -164,6 +174,7 @@ class ProjectController:
         # Statistics and summaries run after each click, so reuse the listing
         # until the user opens that image set again.
         self._plate_cache: dict[tuple[str, int, str], PlateImages] = {}
+        self._plate_read_at: dict[tuple[str, int, str], float] = {}
         # The review filter belongs to the user's pass through the workspace,
         # not to one plate, so it survives switching image sets.
         self._image_filter = ImageFilter.ALL
@@ -398,6 +409,13 @@ class ProjectController:
         project = self._require_active_project()
         summaries: list[ProjectTargetSummary] = []
         for image_set in project.active_image_sets:
+            if not self._image_set_may_hold_targets(image_set):
+                # Nothing is selected in it, so it has nothing to contribute
+                # here - and reading its images to find that out costs a
+                # folder read per well of the plate. A workspace holds thirty
+                # or more plates and an experiment works on a few of them, so
+                # on the share this was most of the wait.
+                continue
             plate = self._load_image_set_plate(image_set)
             if (
                 project.active_image_set_id == image_set.id
@@ -427,6 +445,31 @@ class ProjectController:
         return tuple(
             sorted(summaries, key=lambda summary: summary.target.selected_at)
         )
+
+    def _image_set_may_hold_targets(self, image_set: ProjectImageSet) -> bool:
+        """Whether this image set could contribute a selected well.
+
+        A count in the database rather than a look at the plate: the store
+        knows how many positions this experiment holds in this image set
+        without anything being read off the share.
+
+        The plate on screen is never skipped. Its session in memory is ahead
+        of the database between a click and the checkpoint that follows, so
+        a count would read as zero and the well just clicked would vanish
+        out of the dock.
+        """
+        if self.workspace_store is None:
+            return True
+        project = self.active_project
+        if project is not None and project.active_image_set_id == image_set.id:
+            return True
+        try:
+            return self.workspace_store.target_count_for_image_set(
+                image_set.id, self.experiment_id
+            ) > 0
+        except ReviewPersistenceError:
+            # The count is here to save work. If it cannot be had, do the work.
+            return True
 
     def project_well_summaries(self) -> tuple[ProjectWellSummary, ...]:
         """Every selected well once, in the order its first position was placed."""
@@ -618,12 +661,25 @@ class ProjectController:
     def _load_image_set_plate(
         self, image_set: ProjectImageSet, refresh: bool = False
     ) -> PlateImages:
+        """The image set's images, off the share or off the last reading.
+
+        ``refresh`` is what opening an image set asks for, because a batch
+        still being imaged gains images while the window is open and the
+        plate on screen has to be the plate as it is. It is honoured, but
+        not more often than PLATE_LISTING_IS_FRESH_SECONDS: one reading is
+        97 folder reads and 98 further calls, every one of them a packet and
+        a wait over the share, and switching between two plates to compare
+        them asked for the whole of both again at every switch.
+        """
         plate_format = plate_format_by_id(
             image_set.plate_format_id, image_set.plate_format_version
         )
         if plate_format is None:
             raise ValueError("image set uses an unsupported plate format")
-        plate = None if refresh else self._plate_cache.get(image_set.source_key)
+        if refresh and not self._plate_listing_is_fresh(image_set.source_key):
+            plate = None
+        else:
+            plate = self._plate_cache.get(image_set.source_key)
         if plate is None:
             plate = self.image_repository.load_plate_batch(
                 image_set.plate_code, image_set.batch_id, image_set.profile
@@ -632,7 +688,16 @@ class ProjectController:
         return self._images_supported_by(plate, plate_format)
 
     def _cache_plate(self, plate: PlateImages) -> None:
-        self._plate_cache[(plate.plate_code, plate.batch_id, plate.profile)] = plate
+        key = (plate.plate_code, plate.batch_id, plate.profile)
+        self._plate_cache[key] = plate
+        self._plate_read_at[key] = time.monotonic()
+
+    def _plate_listing_is_fresh(self, key: tuple[str, int, str]) -> bool:
+        read_at = self._plate_read_at.get(key)
+        return (
+            read_at is not None
+            and time.monotonic() - read_at < PLATE_LISTING_IS_FRESH_SECONDS
+        )
 
     @staticmethod
     def _images_supported_by(

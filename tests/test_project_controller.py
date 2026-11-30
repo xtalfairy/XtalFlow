@@ -4,6 +4,7 @@ import pytest
 
 from dataclasses import replace
 
+from xtalflow.application import project_controller
 from xtalflow.application import (
     ProjectController,
     ProjectTargetSummary,
@@ -197,8 +198,17 @@ def test_target_summary_preserves_selection_order_instead_of_well_order(
 @pytest.mark.requires_rmserver_fixture
 @pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
 def test_project_totals_reuse_image_listings_until_image_set_is_reopened(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
+    """One reading of a plate serves every click until it is out of date.
+
+    Opening an image set reads it off the share, because a batch still being
+    imaged gains images while the window is open. But one reading walks
+    every well folder - 97 folder reads and 98 further calls for a plate of
+    192 images, each a packet and a wait over the share - so comparing two
+    plates by switching between them must not pay for the whole of both at
+    every switch.
+    """
     class CountingRepository(RockMakerImageRepository):
         scans: list[tuple[str, int]] = []
 
@@ -211,7 +221,9 @@ def test_project_totals_reuse_image_listings_until_image_set_is_reopened(
     workspace = ProjectController(repository, store.workspace)
     workspace.create_project("FBDD")
     first = workspace.add_pinned_image_set("1070", 5947, "profileID_1", SWISSCI_MIDI_3_LENS)
-    workspace.add_pinned_image_set("1100", 6088, "profileID_1", SWISSCI_MIDI_3_LENS)
+    second = workspace.add_pinned_image_set(
+        "1100", 6088, "profileID_1", SWISSCI_MIDI_3_LENS
+    )
     repository.scans.clear()
 
     for _ in range(3):
@@ -219,8 +231,22 @@ def test_project_totals_reuse_image_listings_until_image_set_is_reopened(
         workspace.project_target_summaries()
     assert repository.scans == []
 
+    # Opening one is where the share used to be read again, every time. The
+    # reading from adding the plate is seconds old and stands.
     workspace.activate_image_set(first.id)
-    assert repository.scans == [("1070", 5947)]
+    workspace.activate_image_set(second.id)
+    workspace.activate_image_set(first.id)
+    assert repository.scans == [], "a reading seconds old is the plate as it is"
+
+    # Old enough to have missed an imaging run, and opening it reads again.
+    # What this gives up is narrow: a new imaging run writes a new batch, and
+    # a new batch is a plate this has never read, so adding or opening the
+    # plate takes it at once. Only images appearing in the batch already open
+    # wait, and only for as long as this.
+    monkeypatch.setattr(project_controller, "PLATE_LISTING_IS_FRESH_SECONDS", 0.0)
+    repository.scans.clear()
+    workspace.activate_image_set(second.id)
+    assert repository.scans == [("1100", 6088)]
     store.close()
 
 
@@ -295,4 +321,48 @@ def test_wells_are_summarised_once_each_with_their_worst_problem(
         or well.worst_issue in well.issues
         for well in wells
     )
+    store.close()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_a_plate_with_nothing_selected_in_it_is_not_read_at_all(
+    tmp_path: Path,
+) -> None:
+    """The dock asked every plate of the workspace for its images.
+
+    A workspace holds thirty or more plates and an experiment works on a
+    few. Reading one plate is 97 folder reads and 98 further calls over the
+    share, and the dock is filled again at every click, so the plates with
+    nothing selected in them were most of the wait. Whether an image set
+    holds anything is a count in the database.
+    """
+    class CountingRepository(RockMakerImageRepository):
+        scans: list[tuple[str, int]] = []
+
+        def load_plate_batch(self, plate_code, batch_id, profile="profileID_1"):
+            self.scans.append((plate_code, batch_id))
+            return super().load_plate_batch(plate_code, batch_id, profile)
+
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    repository = CountingRepository(FIXTURE_ROOT)
+    workspace = ProjectController(repository, store.workspace)
+    workspace.create_project("FBDD")
+    chosen = workspace.add_pinned_image_set(
+        "1070", 5947, "profileID_1", SWISSCI_MIDI_3_LENS
+    )
+    workspace.add_pinned_image_set("1100", 6088, "profileID_1", SWISSCI_MIDI_3_LENS)
+    workspace.activate_image_set(chosen.id)
+    review = workspace.review_controller
+    review.add_target(20, 20, 100, 100)
+    review.checkpoint_current()
+
+    # A fresh controller, so nothing is cached and every read shows.
+    reopened = ProjectController(repository, store.workspace)
+    reopened.open_project(workspace.active_project.id)
+    repository.scans.clear()
+    summaries = reopened.project_target_summaries()
+
+    assert [summary.image.plate_code for summary in summaries] == ["1070"]
+    assert ("1100", 6088) not in repository.scans, "it has nothing selected in it"
     store.close()

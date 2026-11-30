@@ -48,6 +48,7 @@ MIDI_V2 = replace(
         LensDefinition(
             3, "d", 2.77, echo_x_correction_um=-650,
             destination_row_offset=1, destination_column_offset=1,
+            subwell_row=1, subwell_column=1,
         ),
     ),
     instrument_name="SwissCI-MRC-3d-v2",

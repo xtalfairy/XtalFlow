@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 from PyQt5.QtCore import QEvent, QPoint, Qt
-from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtGui import QMouseEvent, qGray
 from PyQt5.QtWidgets import QApplication
 
 from xtalflow.domain.plate_format import SWISSCI_MIDI_3_LENS, SWISSCI_MRC_2_WELL
@@ -369,3 +369,82 @@ def test_each_subwell_is_drawn_where_the_maker_says_it_sits(app) -> None:
     assert two_well == {"a": (0, 1), "b": (1, 1)}
     # One above the other, with the reservoir beside them.
     assert len({column for _, column in two_well.values()}) == 1
+
+
+def test_a_well_is_drawn_as_four_quarters_with_the_reservoir_left_empty(app) -> None:
+    """Looked at, not reasoned about: where the ink actually lands.
+
+    The placement this checks is the whole point of the cell - a mark under
+    the eye in the quarter its subwell occupies in the well. Pinning the
+    numbers the format carries does not check it: with every mark collapsed
+    onto the cell's centre, or back in a row across it, the format's numbers
+    are unchanged and the map is wrong in every cell.
+
+    So count the ink. A Midi-3 well is lens, reservoir, lens, lens, and the
+    reservoir is not photographed and not drawn: three quarters carry a mark
+    and the top right carries nothing.
+    """
+    from PyQt5.QtGui import QImage
+
+    plate_map = PlateMap()
+    plate_map.show_plate(
+        SWISSCI_MIDI_3_LENS,
+        (_cell(1, label="crystal", drops=_drops(
+            ("crystal", 0), ("crystal", 0), ("crystal", 0)
+        )),),
+    )
+    image = _rendered(plate_map).convertToFormat(QImage.Format_Grayscale8)
+    origin_x, origin_y = plate_map._cell_rect(0, 0)
+    half = CELL // 2
+
+    def ink(row: int, column: int) -> int:
+        """Pixels darker than the cell's background in one quarter of it."""
+        return sum(
+            1
+            for y in range(origin_y + row * half, origin_y + (row + 1) * half)
+            for x in range(origin_x + column * half, origin_x + (column + 1) * half)
+            if qGray(image.pixel(x, y)) < 200
+        )
+
+    drawn = {(row, column): ink(row, column) for row in (0, 1) for column in (0, 1)}
+
+    assert drawn[(0, 1)] == 0, f"the top right quarter is the reservoir: {drawn}"
+    for place in ((0, 0), (1, 0), (1, 1)):
+        assert drawn[place] > 10, f"a lens is drawn at {place}: {drawn}"
+
+
+def test_a_well_missing_a_drop_keeps_its_other_subwells_where_they_belong(app) -> None:
+    """A batch still being photographed has wells with images missing.
+
+    Asked of this cell's own marks, the grid shrinks to fit them: a well
+    without its d image drew a and c down the middle of the cell, in the
+    column where d sits in every neighbouring cell - the same subwell in two
+    places on one map. The grid is the plate's, not the cell's.
+    """
+    from PyQt5.QtGui import QImage
+
+    plate_map = PlateMap()
+    whole = _drops(("crystal", 0), ("crystal", 0), ("crystal", 0))
+    plate_map.show_plate(
+        SWISSCI_MIDI_3_LENS,
+        (
+            _cell(1, label="crystal", drops=whole),
+            _cell(2, label="crystal", drops=whole[:2]),
+        ),
+    )
+    image = _rendered(plate_map).convertToFormat(QImage.Format_Grayscale8)
+
+    def column_of_ink(well: int, row: int) -> set[int]:
+        origin_x, origin_y = plate_map._cell_rect(0, well - 1)
+        half = CELL // 2
+        return {
+            (x - origin_x) // half
+            for y in range(origin_y + row * half, origin_y + (row + 1) * half)
+            for x in range(origin_x, origin_x + CELL)
+            if qGray(image.pixel(x, y)) < 200
+        }
+
+    assert column_of_ink(1, 0) == {0}, "a is in the left half of a whole well"
+    assert column_of_ink(2, 0) == {0}, "and in the left half of a well missing d"
+    assert column_of_ink(1, 1) == {0, 1}, "c and d fill the bottom of a whole well"
+    assert column_of_ink(2, 1) == {0}, "c alone stays where c belongs"

@@ -66,6 +66,25 @@ class PlateFormat:
     columns: int = 12
     instrument_name: str = ""
 
+    def __post_init__(self) -> None:
+        """Refuse a format whose subwells share a place in the well.
+
+        The places are what the plate map draws each subwell at, and two
+        lenses given the same one are drawn on top of each other: a well
+        with a crystal in one of three drops and a well with a crystal in
+        all three look identical, which is the defect the places were added
+        to remove. They default to the top left corner, so a lens written
+        without one collides with the first lens rather than standing out,
+        and a format is copied from the one before it.
+        """
+        places = [(lens.subwell_row, lens.subwell_column) for lens in self.lenses]
+        if len(set(places)) != len(places):
+            raise ValueError(
+                f"{self.id} v{self.version}: two lenses sit in the same place "
+                f"in the well ({places}); give each its subwell_row and "
+                "subwell_column from the maker's drawing"
+            )
+
     def address_for(self, well_number: int, drop_number: int) -> WellAddress:
         if not 1 <= well_number <= self.rows * self.columns:
             raise ValueError(

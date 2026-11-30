@@ -292,8 +292,15 @@ class PlateMap(QWidget):
         turns to mush while a polygon stays the shape it is.
         """
         drops = cell.drops or (DropMark(cell.label, cell.positions),)
-        rows = max((drop.row for drop in drops), default=0) + 1
-        columns = max((drop.column for drop in drops), default=0) + 1
+        # From the plate, not from this cell's own marks. A well whose d
+        # image has not been taken yet holds two marks, and asking those two
+        # where the grid ends put them in the middle of a cell whose
+        # neighbours have them at the edges - the same subwell drawn in two
+        # places on one map, which is worse than not drawing it at all. A
+        # partly imaged plate is the ordinary state of a batch still being
+        # photographed.
+        rows = self._format.subwell_rows if self._format is not None else 1
+        columns = self._format.subwell_columns if self._format is not None else 1
         inner = CELL - 2 * MARK_INSET
         slot_x = inner / columns
         slot_y = inner / rows

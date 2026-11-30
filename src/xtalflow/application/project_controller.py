@@ -174,6 +174,9 @@ class ProjectController:
         # Statistics and summaries run after each click, so reuse the listing
         # until the user opens that image set again.
         self._plate_cache: dict[tuple[str, int, str], PlateImages] = {}
+        # The stored review of the plates nobody is working in: see
+        # _review_material_for_reading.
+        self._review_material_read: dict[tuple[str, str, int, str], tuple] = {}
         self._plate_read_at: dict[tuple[str, int, str], float] = {}
         # The review filter belongs to the user's pass through the workspace,
         # not to one plate, so it survives switching image sets.
@@ -388,7 +391,9 @@ class ProjectController:
             ):
                 session = self.review_controller.session
             else:
-                session, _, _, _ = self._load_review_material(image_set, plate)
+                session, _, _, _ = self._review_material_for_reading(
+                    image_set, plate
+                )
             target_images = target_points = reviewed_without = 0
             for image in plate.images:
                 count = session.target_count_for(image)
@@ -424,7 +429,7 @@ class ProjectController:
                 session = self.review_controller.session
                 scoped_store = self.review_controller.store
             else:
-                session, _, _, scoped_store = self._load_review_material(
+                session, _, _, scoped_store = self._review_material_for_reading(
                     image_set, plate
                 )
             for image in plate.images:
@@ -744,6 +749,9 @@ class ProjectController:
         initial_image_key: str | None = None,
     ) -> None:
         project = self._require_active_project()
+        # The plate that was open becomes one of the plates that are read
+        # for counting, and the one opening stops being one.
+        self._forget_read_review_material()
         previous_active_id = project.active_image_set_id
         previous_image_key = image_set.active_image_key
         session, progress, preferences, scoped_store = self._load_review_material(
@@ -769,6 +777,39 @@ class ProjectController:
             image_set.active_image_key = previous_image_key
             raise
         self.review_controller = controller
+
+    def _review_material_for_reading(
+        self, image_set: ProjectImageSet, plate: PlateImages
+    ):
+        """The stored review of a plate nobody is working in.
+
+        Read once for a question rather than once for each questioner.
+        Counting a project's wells asks every plate for its review, and so
+        does counting its positions, and the window asks both of those more
+        than once for one click on a plate. On the operating account's
+        project - eighteen plates of 288 images - one click read a hundred
+        and eight plates' worth of review out of the database and threw
+        every one of them away: measured offscreen on that project, 0.42 s
+        of a 0.95 s click.
+
+        Reading only, and never the plate that is open: that one's review is
+        the session the window is working in, and handing a copy of it out
+        would make two owners of one plate's answers. Everything that writes
+        writes through that session, so letting the whole lot go whenever
+        the open plate changes, or its review is written down, is enough to
+        keep this from answering with yesterday.
+        """
+        key = (image_set.id, plate.plate_code, plate.batch_id, plate.profile)
+        held = self._review_material_read.get(key)
+        if held is not None:
+            return held
+        material = self._load_review_material(image_set, plate)
+        self._review_material_read[key] = material
+        return material
+
+    def _forget_read_review_material(self) -> None:
+        """Let go of what was read for counting: something has been written."""
+        self._review_material_read = {}
 
     def _load_review_material(self, image_set: ProjectImageSet, plate: PlateImages):
         scoped_store = (
@@ -836,6 +877,7 @@ class ProjectController:
     def _checkpoint_active_review(self) -> None:
         if self.review_controller is not None:
             self.review_controller.checkpoint_current(mark_reviewed=True)
+            self._forget_read_review_material()
 
     def _project(self, project_id: str) -> Project:
         project = next((item for item in self.projects if item.id == project_id), None)

@@ -366,3 +366,67 @@ def test_a_plate_with_nothing_selected_in_it_is_not_read_at_all(
     assert [summary.image.plate_code for summary in summaries] == ["1070"]
     assert ("1100", 6088) not in repository.scans, "it has nothing selected in it"
     store.close()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_counting_a_project_reads_each_plate_once_however_often_it_is_asked(
+    tmp_path: Path,
+) -> None:
+    """One click asked for the same plates' reviews over and over.
+
+    Counting the project's wells asks every plate for its review, and so
+    does counting its positions, and the window asks both of those more
+    than once for one click. On the operating account's project - eighteen
+    plates of 288 images - one click read a hundred and eight plates' worth
+    of review out of the database, and every reading of them was the same
+    as the one before it.
+
+    The plate that is open is not in here: its review is the session the
+    window is working in. What is written is written through that session,
+    so a write is what lets the rest go - which the second half of this
+    checks, because a count that never changes again is worse than a slow
+    one.
+    """
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    repository = RockMakerImageRepository(FIXTURE_ROOT)
+    workspace = ProjectController(repository, store.workspace)
+    workspace.create_project("FBDD")
+    first = workspace.add_pinned_image_set(
+        "1070", 5947, "profileID_1", SWISSCI_MIDI_3_LENS
+    )
+    second = workspace.add_pinned_image_set(
+        "1100", 6088, "profileID_1", SWISSCI_MIDI_3_LENS
+    )
+    for image_set in (first, second):
+        workspace.activate_image_set(image_set.id)
+        workspace.review_controller.add_target(20, 20, 100, 100)
+        workspace.review_controller.checkpoint_current()
+    workspace.activate_image_set(first.id)
+
+    reads: list[str] = []
+    real = workspace._load_review_material
+
+    def counting(image_set, plate):
+        reads.append(image_set.id)
+        return real(image_set, plate)
+
+    workspace._load_review_material = counting
+
+    # What one click on a plate asks for, in the order the window asks it.
+    for _ in range(2):
+        workspace.project_target_summaries()
+        workspace.project_well_summaries()
+        workspace.image_set_review_statistics()
+
+    assert reads == [second.id], reads
+    assert first.id not in reads, "the open plate's review is the live session"
+
+    # Written down, so the counts must come from the database again.
+    workspace.review_controller.add_target(40, 40, 100, 100)
+    workspace._checkpoint_active_review()
+    reads.clear()
+    workspace.image_set_review_statistics()
+
+    assert reads == [second.id], "a write lets the counted plates go"
+    store.close()

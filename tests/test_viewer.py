@@ -8682,3 +8682,60 @@ def test_the_counts_beside_the_plates_are_not_read_on_the_window_thread(
     assert any(name != "MainThread" for name, _ in repository.read_by)
     window.close()
     app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_selected_wells_dock_says_when_it_is_still_missing_a_plate(
+    tmp_path: Path,
+) -> None:
+    """A list missing a plate looks like a plate with nothing selected in it.
+
+    Filling the dock asks which image each position is on, which only the
+    share can answer: on the instrument that was twelve plates read on the
+    thread that draws, 1152 stat and 1152 scandir calls, ten seconds each
+    with the share down. It now shows what has been read - and says so,
+    because the one thing nobody may have to wonder about is whether what
+    is on screen is all of it.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    window.load_plate("2069", SWISSCI_MRC_2_WELL)
+    window._handle_image_click(600, 500, Qt.LeftButton)
+    # Shown, because the dock fills itself only while it can be seen.
+    window.show()
+    window.target_summary_dock.show()
+    app.processEvents()
+
+    controller = window.project_controller
+    other = next(
+        item
+        for item in controller.active_project.active_image_sets
+        if item.id != controller.active_project.active_image_set_id
+    )
+    controller.activate_image_set(other.id)
+    window._adopt_active_review()
+    window._handle_image_click(600, 500, Qt.LeftButton)
+    app.processEvents()
+    # As it is when the window opens on a project: one plate read, and the
+    # rest of it waiting on the thread that reads plates.
+    controller._plate_cache.pop(other.source_key, None)
+    controller._forget_read_review_material()
+
+    window._refresh_target_summary()
+
+    assert "reading 1 more plate" in window.target_summary_dock.windowTitle()
+
+    deadline = time.monotonic() + 20
+    while window._plate_listing_busy and time.monotonic() < deadline:
+        app.processEvents()
+        QTest.qWait(20)
+    window._refresh_target_summary()
+
+    assert window.target_summary_dock.windowTitle() == "Selected wells"
+    window.close()
+    app.processEvents()

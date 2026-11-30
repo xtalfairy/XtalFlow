@@ -510,3 +510,16 @@ def test_the_panel_asks_for_room_for_the_whole_plate_at_its_smallest(app) -> Non
 
     assert panel.map.minimumSizeHint().height() == whole_plate
     assert panel.minimumSizeHint().height() > whole_plate, "the legend as well"
+
+    # And that minimum has to be enough, which is the part that was wrong:
+    # given exactly it, by a dock area with another dock to feed, the whole
+    # plate still has to be there. The legend wraps to three lines at this
+    # width and the panel was asking for one.
+    panel.resize(526, panel.minimumSizeHint().height())
+    panel.show()
+    panel.layout().activate()
+    drawn = (panel.map.height() - MARGIN_TOP) // (panel.map._cell + GAP)
+
+    assert drawn >= rows, (
+        f"only {drawn} of {rows} rows fit at the panel's own minimum height"
+    )

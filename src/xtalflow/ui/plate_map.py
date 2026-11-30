@@ -452,6 +452,21 @@ class PlateMapPanel(QWidget):
         layout.addWidget(self.legend_label)
         self.setLayout(layout)
 
+    def minimumSizeHint(self) -> QSize:
+        """Room for the whole plate at its smallest, legend as it will wrap.
+
+        A label that wraps reports a minimum for a line of it, not for the
+        three lines it becomes at the width the dock has. The panel asked
+        for the one-line figure, the dock area gave it exactly that, and the
+        two lines nobody counted came off the bottom of the map: rows G and
+        H again, at the dock's own minimum height.
+        """
+        hint = super().minimumSizeHint()
+        width = max(hint.width(), self.map.minimumSizeHint().width())
+        wrapped = self.legend_label.heightForWidth(width)
+        counted = self.legend_label.minimumSizeHint().height()
+        return QSize(width, hint.height() + max(0, wrapped - counted))
+
     def show_plate(self, heading: str, plate_format, cells, current_well=None) -> None:
         self.heading_label.setText(heading)
         self.map.show_plate(plate_format, cells, current_well)

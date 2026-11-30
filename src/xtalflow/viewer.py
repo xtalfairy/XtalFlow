@@ -1891,7 +1891,20 @@ class ViewerWindow(QMainWindow):
             if current_item is not None else None
         )
         try:
-            all_wells = self.project_controller.project_well_summaries()
+            all_wells = self.project_controller.project_well_summaries(
+                listed_only=True
+            )
+            # Said, not hidden: a list of selected wells that is missing a
+            # plate looks exactly like a plate with nothing selected in it,
+            # and the one thing nobody may wonder about is whether what is
+            # on screen is all of it.
+            unread = len(self.project_controller.image_sets_awaiting_targets())
+            self.target_summary_dock.setWindowTitle(
+                f"Selected wells  ·  reading {unread} more "
+                f"plate{'' if unread == 1 else 's'}…"
+                if unread
+                else "Selected wells"
+            )
         except IMAGE_SOURCE_ERRORS as error:
             self.status_message_label.show_message(
                 f"Target summary unavailable: {error}"
@@ -2141,7 +2154,9 @@ class ViewerWindow(QMainWindow):
     def _first_outside_target(self, image_set_id: str, image_key: str) -> str | None:
         """The position that sits outside its well, so the eye lands on it."""
         try:
-            summaries = self.project_controller.project_target_summaries()
+            summaries = self.project_controller.project_target_summaries(
+                listed_only=True
+            )
         except IMAGE_SOURCE_ERRORS:
             return None
         return next(

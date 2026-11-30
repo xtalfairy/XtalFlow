@@ -430,6 +430,14 @@ class ProjectController:
         """Whether this image set's plate has been read off the share already."""
         return image_set.source_key in self._plate_cache
 
+    def image_sets_awaiting_targets(self) -> tuple[ProjectImageSet, ...]:
+        """Image sets that may hold positions and have not been read yet."""
+        return tuple(
+            image_set
+            for image_set in self.image_sets_awaiting_listing()
+            if self._image_set_may_hold_targets(image_set)
+        )
+
     def image_sets_awaiting_listing(self) -> tuple[ProjectImageSet, ...]:
         """The active image sets whose plate nobody has read yet."""
         project = self.active_project
@@ -456,10 +464,28 @@ class ProjectController:
         """Keep a plate read elsewhere. The window's thread, like every write."""
         self._cache_plate(plate)
 
-    def project_target_summaries(self) -> tuple[ProjectTargetSummary, ...]:
+    def project_target_summaries(
+        self, listed_only: bool = False
+    ) -> tuple[ProjectTargetSummary, ...]:
+        """Every position in the project, with the image and boundary it is on.
+
+        ``listed_only`` leaves out the image sets whose plate has not been
+        read off the share yet, rather than reading it here. Which image a
+        position is on can only be answered by the share, so filling the
+        panels asked for twelve plates - 1152 stat and 1152 scandir calls
+        on the thread that draws, traced on the instrument, and ten seconds
+        each with the share down.
+
+        It is off by default and stays off for everything that has to be
+        complete to be right: the plan, the worksheets, removing positions.
+        A panel redrawn at every click can show what is known and be asked
+        again; a worksheet missing a plate is a wrong worksheet.
+        """
         project = self._require_active_project()
         summaries: list[ProjectTargetSummary] = []
         for image_set in project.active_image_sets:
+            if listed_only and not self.plate_listing_is_held(image_set):
+                continue
             if not self._image_set_may_hold_targets(image_set):
                 # Nothing is selected in it, so it has nothing to contribute
                 # here - and reading its images to find that out costs a
@@ -522,10 +548,16 @@ class ProjectController:
             # The count is here to save work. If it cannot be had, do the work.
             return True
 
-    def project_well_summaries(self) -> tuple[ProjectWellSummary, ...]:
-        """Every selected well once, in the order its first position was placed."""
+    def project_well_summaries(
+        self, listed_only: bool = False
+    ) -> tuple[ProjectWellSummary, ...]:
+        """Every selected well once, in the order its first position was placed.
+
+        ``listed_only`` as in project_target_summaries, and off by default
+        for the same reason.
+        """
         grouped: dict[tuple[str, str], list[ProjectTargetSummary]] = {}
-        for summary in self.project_target_summaries():
+        for summary in self.project_target_summaries(listed_only):
             grouped.setdefault(
                 (summary.image_set_id, summary.image.image_key), []
             ).append(summary)

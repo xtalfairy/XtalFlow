@@ -379,11 +379,27 @@ class ProjectController:
               for field in ProjectReviewStatistics.__dataclass_fields__)
         )
 
-    def image_set_review_statistics(self) -> dict[str, ProjectReviewStatistics]:
-        """Review progress of each active image set, keyed by image set ID."""
+    def image_set_review_statistics(
+        self, listed_only: bool = False
+    ) -> dict[str, ProjectReviewStatistics]:
+        """Review progress of each active image set, keyed by image set ID.
+
+        ``listed_only`` leaves out the image sets whose plate has not been
+        read off the share yet, instead of reading it here. How many images
+        a plate holds is a property of the share and of nothing else, so
+        every plate in the project had to be listed to fill in the "n of N"
+        beside it in the plate list: traced on the instrument, 1728 stat and
+        1728 scandir calls on the window's own thread for eighteen plates,
+        and every one of them would wait the full soft timeout with the
+        share down. The window asks for what has been read, has the rest
+        read on a thread, and asks again; until then the plate list says how
+        many positions a plate holds and not how much of it has been seen.
+        """
         project = self._require_active_project()
         statistics: dict[str, ProjectReviewStatistics] = {}
         for image_set in project.active_image_sets:
+            if listed_only and not self.plate_listing_is_held(image_set):
+                continue
             plate = self._load_image_set_plate(image_set)
             if (
                 project.active_image_set_id == image_set.id
@@ -409,6 +425,36 @@ class ProjectController:
                 total - reviewed,
             )
         return statistics
+
+    def plate_listing_is_held(self, image_set: ProjectImageSet) -> bool:
+        """Whether this image set's plate has been read off the share already."""
+        return image_set.source_key in self._plate_cache
+
+    def image_sets_awaiting_listing(self) -> tuple[ProjectImageSet, ...]:
+        """The active image sets whose plate nobody has read yet."""
+        project = self.active_project
+        if project is None:
+            return ()
+        return tuple(
+            image_set
+            for image_set in project.active_image_sets
+            if not self.plate_listing_is_held(image_set)
+        )
+
+    def read_plate_listing(self, image_set: ProjectImageSet) -> PlateImages:
+        """Read one image set's plate off the share.
+
+        Safe to call away from the window's thread: it reads the share and
+        touches neither the database nor anything this object keeps. What
+        comes back is given to keep_plate_listing on the window's thread.
+        """
+        return self.image_repository.load_plate_batch(
+            image_set.plate_code, image_set.batch_id, image_set.profile
+        )
+
+    def keep_plate_listing(self, plate: PlateImages) -> None:
+        """Keep a plate read elsewhere. The window's thread, like every write."""
+        self._cache_plate(plate)
 
     def project_target_summaries(self) -> tuple[ProjectTargetSummary, ...]:
         project = self._require_active_project()

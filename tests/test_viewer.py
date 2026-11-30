@@ -8621,3 +8621,64 @@ def test_the_walks_pace_decides_whether_a_worker_starts_at_all(
     assert detector.asked, "a person's step leaves a core free and it went unused"
     window.close()
     app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_counts_beside_the_plates_are_not_read_on_the_window_thread(
+    tmp_path: Path,
+) -> None:
+    """How much of a plate there is to see is a question for the share.
+
+    The plate list says "n of N seen" for every plate in the project, and N
+    is a count of what is on the share: listing one plate is 97 folder
+    reads, and the operating account's project holds eighteen. Traced on
+    the instrument, that was 1728 stat and 1728 scandir calls on the thread
+    that draws - about a second with the share answering, and ten seconds a
+    call with it down, which is what an instrument that is switched off
+    does to every one of them.
+    """
+    import threading as threading_module
+
+    class ListeningRepository(RockMakerImageRepository):
+        read_by: list[tuple[str, str]] = []
+
+        def load_plate_batch(self, plate_code, batch_id, profile="profileID_1"):
+            self.read_by.append(
+                (threading_module.current_thread().name, plate_code)
+            )
+            return super().load_plate_batch(plate_code, batch_id, profile)
+
+    app = QApplication.instance() or QApplication([])
+    repository = ListeningRepository(FIXTURE_ROOT)
+    window = ViewerWindow(repository, SQLiteReviewStore(tmp_path / "reviews.sqlite3"))
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    window.load_plate("2069", SWISSCI_MRC_2_WELL)
+    app.processEvents()
+
+    controller = window.project_controller
+    sets = controller.active_project.active_image_sets
+    other = next(
+        item for item in sets if item.id != controller.active_project.active_image_set_id
+    )
+    # As it is when the window opens: the plate that is open has been read,
+    # and the rest of the project has not.
+    controller._plate_cache.pop(other.source_key, None)
+    repository.read_by.clear()
+
+    window._update_review_summary()
+
+    on_this_thread = [name for name, _ in repository.read_by if name == "MainThread"]
+    assert on_this_thread == [], f"the window thread read the share: {repository.read_by}"
+
+    # And the counts arrive, because a plate list without them is not the fix.
+    deadline = time.monotonic() + 20
+    while window._plate_listing_busy and time.monotonic() < deadline:
+        app.processEvents()
+        QTest.qWait(20)
+    app.processEvents()
+
+    assert set(window.image_set_model._statistics) == {item.id for item in sets}
+    assert any(name != "MainThread" for name, _ in repository.read_by)
+    window.close()
+    app.processEvents()

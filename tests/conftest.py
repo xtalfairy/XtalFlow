@@ -62,6 +62,7 @@ def _no_worker_outlives_its_test():
             continue
         widget._calibration_prefetch_stop = True
         widget._crystal_stop_scoring = True
+        widget._plate_listing_stop = True
         widget._closing = True
         # The timers as well as the threads, and before them: a poll left
         # running fires inside the NEXT test and writes this one's answers
@@ -72,6 +73,7 @@ def _no_worker_outlives_its_test():
         for timer in (
             "_calibration_prefetch_poll",
             "_calibration_prefetch_restart",
+            "_plate_listing_poll",
             "_crystal_scoring_timer",
             "_share_check_timer",
         ):
@@ -83,6 +85,7 @@ def _no_worker_outlives_its_test():
         # holds, so there is nothing here to join: the flag above stops it
         # between images, and its poll is stopped with the others.
         workers.append(getattr(widget, "_share_worker", None))
+        workers.append(getattr(widget, "_plate_listing_worker", None))
     for worker in workers:
         if worker is not None and worker.is_alive():
             # One image's detection is about a seventh of a second, and the

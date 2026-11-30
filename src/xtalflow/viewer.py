@@ -327,6 +327,15 @@ class ViewerWindow(QMainWindow):
         self._calibration_prefetch_poll.timeout.connect(
             self._take_prefetched_calibrations
         )
+        # Reading the project's other plates off the share, for the counts
+        # beside them in the plate list: see _list_plates_when_free.
+        self._plate_listing_busy = False
+        self._plate_listing_stop = False
+        self._plate_listing_worker: threading.Thread | None = None
+        self._plate_listing_found: list = []
+        self._plate_listing_poll = QTimer(self)
+        self._plate_listing_poll.setInterval(200)
+        self._plate_listing_poll.timeout.connect(self._take_plate_listings)
         self._share_check_busy = False
         self._share_reader = ShareReader()
         self._share_worker: threading.Thread | None = None
@@ -2781,6 +2790,82 @@ class ViewerWindow(QMainWindow):
             self._apply_crystal_order()
         self._score_open_plate()
 
+    def _list_plates_when_free(self) -> None:
+        """Read the project's unlisted plates off the share, off this thread.
+
+        The plate list says how much of each plate has been seen, and how
+        much there is to see is a property of the share: listing one plate
+        is 97 folder reads, and a project holds eighteen. Done here, that
+        was 1728 stat and 1728 scandir calls on the thread that draws -
+        about a second with the share answering, and ten seconds a call with
+        it down, which is the state an instrument is in whenever nobody is
+        using it that day.
+
+        Nothing waits for this. The list shows what is known and fills in
+        as the readings land; a plate that cannot be read stays as it was,
+        and the next refresh asks again.
+        """
+        if self._plate_listing_busy or self._closing:
+            return
+        awaiting = self.project_controller.image_sets_awaiting_listing()
+        if not awaiting:
+            return
+        controller = self.project_controller
+        found: list = []
+
+        def work() -> None:
+            for image_set in awaiting:
+                if self._plate_listing_stop:
+                    return
+                try:
+                    found.append(controller.read_plate_listing(image_set))
+                except IMAGE_SOURCE_ERRORS:
+                    # The share, not this plate. Asked again at the next
+                    # refresh rather than nineteen more times now.
+                    return
+
+        self._plate_listing_busy = True
+        self._plate_listing_stop = False
+        self._plate_listing_found = found
+        worker = threading.Thread(target=work, name="xtalflow-plates", daemon=True)
+        self._plate_listing_worker = worker
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._plate_listing_busy = False
+            self._plate_listing_worker = None
+            operations_log.problem("plate-listing-refused", reason=str(error))
+            return
+        self._plate_listing_poll.start()
+
+    def _take_plate_listings(self) -> None:
+        """Keep what the reader found, on this thread, and say the counts."""
+        worker = self._plate_listing_worker
+        still_reading = worker is not None and worker.is_alive()
+        if self._closing:
+            self._end_plate_listing()
+            return
+        kept = False
+        while self._plate_listing_found:
+            self.project_controller.keep_plate_listing(
+                self._plate_listing_found.pop(0)
+            )
+            kept = True
+        if still_reading and not self._plate_listing_stop:
+            if kept:
+                self._update_review_summary()
+            return
+        self._end_plate_listing()
+        if kept:
+            self._update_review_summary()
+
+    def _end_plate_listing(self) -> None:
+        self._plate_listing_poll.stop()
+        self._plate_listing_stop = True
+        self._plate_listing_busy = False
+        self._plate_listing_worker = None
+        self._plate_listing_found = []
+
     def _prefetch_calibrations_when_free(self) -> None:
         """Begin detecting ahead once the last plate's worker has let go."""
         if self._calibration_prefetch_busy:
@@ -3379,11 +3464,14 @@ class ViewerWindow(QMainWindow):
         if self.project_controller.active_project is None:
             return
         try:
-            per_image_set = self.project_controller.image_set_review_statistics()
+            per_image_set = self.project_controller.image_set_review_statistics(
+                listed_only=True
+            )
         except IMAGE_SOURCE_ERRORS:
             self._update_navigation()
             return
         self.image_set_model.set_statistics(per_image_set)
+        self._list_plates_when_free()
         self._update_navigation()
         if (
             self.experiments.current_editor is not None
@@ -3427,6 +3515,7 @@ class ViewerWindow(QMainWindow):
         # database: see _take_prefetched_calibrations.
         self._calibration_prefetch_stop = True
         self._calibration_prefetch_restart.stop()
+        self._plate_listing_stop = True
         for editor in tuple(self.experiments._editors.values()):
             self.experiments._leave_experiment(editor)
         while self.controller is not None:

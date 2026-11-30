@@ -287,3 +287,25 @@ def test_a_file_that_cannot_be_read_is_refused_as_the_share_and_not_the_image(
 
     with pytest.raises(CalibrationImageUnreadable):
         OpenCVWellDetector().detect(missing)
+
+
+def test_detection_ahead_leaves_out_what_something_else_already_decided() -> None:
+    """The walk reaches wells before this does and detects them itself.
+
+    Detecting one again costs a tenth of a second of a core the walk is
+    competing for, and on the instrument that made the worst step of a walk
+    at full speed 217 ms against 140 ms with no worker at all.
+    """
+    images = [_image(well) for well in (1, 2, 3)]
+    found = WellBoundary(612.0, 512.0, 480.0, 480.0, 0.9)
+    detector = _CountingDetector([found])
+    decided = {_image(2).image_key}
+    reported: list = []
+
+    detect_boundaries(
+        detector, images, reported.append, lambda: False,
+        lambda image: image.image_key in decided,
+    )
+
+    assert [result.image.well_number for result in reported] == [1, 3]
+    assert detector.asked == [_image(1).image_key, _image(3).image_key]

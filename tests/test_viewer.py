@@ -67,7 +67,11 @@ from xtalflow.domain.mxlive import MxLiveLabwork, MxLiveReadError
 from xtalflow.ui import icons, theme
 from xtalflow.ui.plan_editors import FragmentScreeningEditor
 from xtalflow.ui.load_plates_dialog import LoadPlatesDialog
-from xtalflow.viewer import CRYSTAL_ORDER_LABEL, ViewerWindow
+from xtalflow.viewer import (
+    CRYSTAL_ORDER_LABEL,
+    WALK_IS_RACING_SECONDS,
+    ViewerWindow,
+)
 from xtalflow.viewer import main
 from xtalflow.settings import DEFAULT_SETTINGS, standard_instruments
 from xtalflow.infrastructure.user_preferences import JsonUserPreferencesStore
@@ -8072,8 +8076,12 @@ def test_the_walk_does_not_stop_to_detect_wells_detected_ahead_of_it(
 
     window.load_plate("2070", SWISSCI_MRC_2_WELL)
     images = len(window.controller.plate.images)
+    # Opening the plate detected its first well on this thread, so the
+    # worker is standing down; it starts a moment after the walk goes quiet.
     deadline = time.monotonic() + 60
-    while window._calibration_prefetch_busy and time.monotonic() < deadline:
+    while (
+        len(set(detector.asked)) < images or window._calibration_prefetch_busy
+    ) and time.monotonic() < deadline:
         app.processEvents()
         QTest.qWait(20)
     assert not window._calibration_prefetch_busy, "detecting ahead did not finish"
@@ -8106,6 +8114,12 @@ def test_detecting_ahead_stops_when_the_window_closes(tmp_path: Path) -> None:
 
     window.well_detector = _SlowDetector()
     window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    # Wait out the moment the worker stands down for, so that what is
+    # closed on is a run that is really under way.
+    deadline = time.monotonic() + 30
+    while len(window.well_detector.asked) < 3 and time.monotonic() < deadline:
+        app.processEvents()
+        QTest.qWait(20)
     assert window._calibration_prefetch_busy, "detecting ahead should have started"
 
     window.close()
@@ -8196,5 +8210,102 @@ def test_opening_one_plate_after_another_leaves_no_timer_behind(
         QTest.qWait(20)
 
     assert len(window.findChildren(QTimer)) == settled
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_walk_takes_a_boundary_the_worker_has_found_but_not_handed_over(
+    tmp_path: Path,
+) -> None:
+    """A walk at full speed outran the poll and detected the same images.
+
+    The worker reports what it finds into a list that a timer empties every
+    200 ms. Until it does, nothing the display reads knows about it, so a
+    walk moving faster than that detected the well again on the thread that
+    draws - while the worker was still on it - and the two spent a core each
+    on one answer. Measured on the instrument: the worst step of such a walk
+    was 217 ms, against 140 ms with no worker running at all.
+    """
+    from xtalflow.application.calibration_service import DetectedBoundary
+    from xtalflow.domain import WellBoundary as Boundary
+
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    detector = _CountingWellDetector()
+    window.well_detector = detector
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    window._calibration_prefetch_stop = True
+    app.processEvents()
+    while window._calibration_prefetch_busy:
+        QTest.qWait(20)
+
+    # The next well, with a boundary the worker has found and not handed on.
+    coming = window.controller.plate.images[window.controller.image_index + 1]
+    window._calibration_services = {}
+    window._calibration_decided = set()
+    window._calibration_prefetch_busy = True
+    window._calibration_prefetch_worker = None
+    window._calibration_prefetch_set = window.project_controller.active_image_set.id
+    window._calibration_prefetch_format = window._active_plate_format()
+    window._calibration_prefetch_found = [
+        DetectedBoundary(coming, Boundary(500.0, 400.0, 321.0, 321.0, 0.77))
+    ]
+    detector.asked.clear()
+
+    window.show_next()
+
+    assert window.controller.current_image.image_key == coming.image_key
+    assert detector.asked == [], "it detected what the worker had already found"
+    assert window.current_calibration.radius_x_px == 321.0
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_worker_stands_down_while_the_walk_is_detecting_for_itself(
+    tmp_path: Path,
+) -> None:
+    """A walk faster than the worker must not be racing it.
+
+    Both go through the same images in the same order and both take the same
+    tenth of a second, so a worker allowed to run one image in front of a
+    walk that is detecting reaches each image exactly as the walk does: on
+    the instrument, 14 of 17 images were detected twice, and the worst step
+    was 217 ms against 140 ms with no worker at all. Measured here after
+    this: a walk with no pause asks for every image exactly once and is as
+    fast as it is with no worker, and at a pace of 0.7 s a step the worker
+    detects 79 of the 80 and a step is 12 ms instead of 137 ms.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    detector = _CountingWellDetector()
+    window.well_detector = detector
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+
+    # The plate has just been opened, so the first well was detected here.
+    assert window._walk_is_racing()
+    for _ in range(10):
+        window.show_next()
+        app.processEvents()
+    assert window._walk_is_racing(), "a walk with no pause is still racing"
+
+    asked_twice = {
+        key for key in detector.asked if detector.asked.count(key) > 1
+    }
+    assert asked_twice == set(), "the worker detected what the walk was on"
+
+    # A pause is what lets it in, and it is the pause of somebody looking at
+    # a crystal rather than a wait anybody would notice.
+    window._walk_detected_at -= WALK_IS_RACING_SECONDS + 0.1
+    assert not window._walk_is_racing()
     window.close()
     app.processEvents()

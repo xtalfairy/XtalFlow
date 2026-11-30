@@ -13,6 +13,7 @@ import os
 import sys
 import socket
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from typing import TypeVar
@@ -63,6 +64,7 @@ from PyQt5.QtWidgets import (
 
 from xtalflow.application import (
     CalibrationDetectionError,
+    CalibrationImageUnreadable,
     ProjectController,
     ReviewController,
     ReviewPersistenceError,
@@ -165,6 +167,14 @@ T = TypeVar("T")
 # anyone, so often enough to notice before the next save, and rarely enough
 # that a slow mount is not being asked constantly.
 SHARE_CHECK_MILLISECONDS = 60_000
+# How long after the walk has detected a well for itself the worker stays
+# out of the way. The two go through the same images in the same order and
+# at the same speed, so a worker running alongside a walk that is detecting
+# spends a core on the answer the walk is already working out: measured on
+# the instrument, the worst step of such a walk was 217 ms against 140 ms
+# with no worker at all. Short enough that a pause to look at a crystal
+# starts it again, long enough that holding the arrow key down keeps it off.
+WALK_IS_RACING_SECONDS = 0.5
 
 
 # One wording in one place: it is on a checkbox, in its tooltip, in its
@@ -270,6 +280,22 @@ class ViewerWindow(QMainWindow):
         self._calibration_prefetch_found: list[DetectedBoundary] = []
         self._calibration_prefetch_set = ""
         self._calibration_prefetch_format: PlateFormat | None = None
+        # The image keys something has already decided, for the worker to
+        # read from its own thread: a plain set, because it may not touch the
+        # store or a window from there. Both a boundary and a refusal count,
+        # and both can come from the walk as easily as from the worker.
+        self._calibration_decided: set[str] = set()
+        # When the walk last had to detect a well on this thread. While that
+        # is recent the worker stands down: see WALK_IS_RACING_SECONDS.
+        self._walk_detected_at = 0.0
+        self._calibration_prefetch_restart = QTimer(self)
+        self._calibration_prefetch_restart.setSingleShot(True)
+        self._calibration_prefetch_restart.setInterval(
+            int(WALK_IS_RACING_SECONDS * 1000) + 100
+        )
+        self._calibration_prefetch_restart.timeout.connect(
+            self._prefetch_calibrations_when_free
+        )
         # One poll for the life of the window rather than one per plate, for
         # the reason the share poll gives: a timer made on every plate opened
         # is never collected while the window lives, and its handler holds
@@ -1420,6 +1446,7 @@ class ViewerWindow(QMainWindow):
         # with it, and so does any detection still running for it.
         self._calibration_prefetch_stop = True
         self._calibration_services = {}
+        self._calibration_decided = set()
         if self.controller is None:
             self.calibration_service = None
             self.current_calibration = None
@@ -2318,15 +2345,37 @@ class ViewerWindow(QMainWindow):
     def _load_current_calibration(self, force_detection: bool = False) -> None:
         if self.controller is None or self.calibration_service is None:
             return
+        held = self.calibration_service.held(self.controller.current_image)
+        if held is None and not force_detection:
+            # About to detect on this thread, or take what the worker has:
+            # either way the worker must not be racing the walk from here.
+            self._walk_detected_at = time.monotonic()
+            self._calibration_prefetch_restart.start()
+        if self._calibration_prefetch_busy and not force_detection:
+            # The worker may have this image's boundary in the list the poll
+            # has not come round to yet, and taking it now costs a database
+            # read against the tenth of a second of detecting it again. Held
+            # back by the poll, a walk at full speed outran it and detected
+            # the same images the worker was detecting, so the two spent a
+            # core each on the same answer: measured on the instrument, the
+            # worst step of such a walk was 217 ms against 140 ms with no
+            # worker at all.
+            self._take_prefetched_calibrations()
+        image = self.controller.current_image
         try:
             calibration = self.calibration_service.calibration_for(
-                self.controller.current_image, force_detection
+                image, force_detection
             )
         except (CalibrationDetectionError, ReviewPersistenceError) as error:
+            # A refusal is a decision as much as a boundary is; what the
+            # share would not answer is not, and is left to be asked again.
+            if not isinstance(error, CalibrationImageUnreadable):
+                self._calibration_decided.add(image.image_key)
             self.current_calibration = None
             self.image_canvas.set_calibration(None)
             self._show_calibration_status(None, str(error))
             return
+        self._calibration_decided.add(image.image_key)
         active_image_set = self.project_controller.active_image_set
         should_auto_confirm = (
             active_image_set is not None
@@ -2652,7 +2701,8 @@ class ViewerWindow(QMainWindow):
                 detector,
                 images,
                 found.append,
-                lambda: self._calibration_prefetch_stop,
+                lambda: self._calibration_prefetch_stop or self._walk_is_racing(),
+                lambda image: image.image_key in self._calibration_decided,
             )
 
         self._calibration_prefetch_busy = True
@@ -2677,6 +2727,20 @@ class ViewerWindow(QMainWindow):
             operations_log.problem("well-prefetch-refused", reason=str(error))
             return
         self._calibration_prefetch_poll.start()
+
+    def _walk_is_racing(self) -> bool:
+        """True while the walk is detecting wells for itself.
+
+        Then there is no spare core to detect ahead on, and a worker that
+        went on would be one image in front of the walk - which is the worst
+        place to be, because both take the same tenth of a second, so the
+        walk reaches each image exactly as the worker starts it and detects
+        it again. Standing down leaves the walk exactly as fast as it was
+        before any of this existed, and the moment the walk pauses - to look
+        at a crystal, to place a position - the worker starts again and the
+        rest of the plate is detected ahead of it.
+        """
+        return time.monotonic() - self._walk_detected_at < WALK_IS_RACING_SECONDS
 
     def _images_wanting_a_boundary(
         self, plate_format: PlateFormat
@@ -2732,6 +2796,9 @@ class ViewerWindow(QMainWindow):
                     break
             elif found.about_the_image:
                 service.refuse(found.image.image_key, found.refusal)
+            else:
+                continue  # The share said nothing about this image.
+            self._calibration_decided.add(found.image.image_key)
         if still_working and not self._calibration_prefetch_stop:
             return
         self._end_calibration_prefetch()

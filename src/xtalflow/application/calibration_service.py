@@ -195,6 +195,7 @@ def detect_boundaries(
     images: Sequence[CrystalImage],
     report: Callable[[DetectedBoundary], None],
     should_stop: Callable[[], bool] = lambda: False,
+    is_decided: Callable[[CrystalImage], bool] = lambda image: False,
 ) -> None:
     """Detect each image in turn, reporting every one as it is finished.
 
@@ -203,10 +204,19 @@ def detect_boundaries(
     another thread, and never a window or a database. It asks ``should_stop``
     before each image rather than after, so that a plate which has been
     closed costs nothing more.
+
+    ``is_decided`` is asked the same way, and for the same reason the other
+    way round: the walk detects whatever it reaches before this does, so by
+    the time this arrives the answer may already exist. Detecting it again
+    would cost a tenth of a second of a core that the walk is competing for.
+    Whatever answers it must be readable from this thread without touching a
+    database or a window.
     """
     for image in images:
         if should_stop():
             return
+        if is_decided(image):
+            continue
         try:
             report(DetectedBoundary(image, detector.detect(image)))
         except CalibrationImageUnreadable as error:

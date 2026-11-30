@@ -284,8 +284,24 @@ def with_network_path_policy(
 
 
 def _is_within_project(path: Path) -> bool:
+    """Whether a path is one of the repository's own, decided without asking.
+
+    Without asking the filesystem, which is the whole point. This runs over
+    every instrument root before the window opens, and resolve() walks a
+    path one component at a time: on the instrument, with one cifs mount
+    unreachable, a single lstat of it returned EHOSTDOWN after exactly ten
+    seconds, twice, and the window took 25 s to appear instead of three.
+    A share that is down must make the program say so, not wait for it.
+
+    PROJECT_ROOT is resolved where it is defined, off this module's own file
+    and so off local disk. What is left is arithmetic on the text of the
+    path, with abspath for a relative one given on the command line. A
+    symlink from inside the repository out to a share would now be called
+    one of ours; nothing makes one, and no answer here is worth ten seconds
+    of a window that will not open.
+    """
     try:
-        path.resolve().relative_to(PROJECT_ROOT)
+        Path(os.path.abspath(path)).relative_to(PROJECT_ROOT)
     except ValueError:
         return False
     return True

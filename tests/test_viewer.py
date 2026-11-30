@@ -69,6 +69,7 @@ from xtalflow.ui.plan_editors import FragmentScreeningEditor
 from xtalflow.ui.load_plates_dialog import LoadPlatesDialog
 from xtalflow.viewer import (
     CRYSTAL_ORDER_LABEL,
+    WALK_AT_FULL_SPEED_SECONDS,
     WALK_IS_RACING_SECONDS,
     ViewerWindow,
 )
@@ -8239,11 +8240,11 @@ def test_the_walk_takes_a_boundary_the_worker_has_found_but_not_handed_over(
     )
     detector = _CountingWellDetector()
     window.well_detector = detector
+    # No worker of its own: this test is the worker, and a real one would
+    # have recorded boundaries for these very images before the setup below.
+    window._prefetch_calibrations_when_free = lambda: None
     window.load_plate("2070", SWISSCI_MRC_2_WELL)
-    window._calibration_prefetch_stop = True
     app.processEvents()
-    while window._calibration_prefetch_busy:
-        QTest.qWait(20)
 
     # The next well, with a boundary the worker has found and not handed on.
     coming = window.controller.plate.images[window.controller.image_index + 1]
@@ -8292,8 +8293,9 @@ def test_the_worker_stands_down_while_the_walk_is_detecting_for_itself(
     window.well_detector = detector
     window.load_plate("2070", SWISSCI_MRC_2_WELL)
 
-    # The plate has just been opened, so the first well was detected here.
-    assert window._walk_is_racing()
+    # One detection says nothing about how fast the walk is going, so a
+    # plate just opened does not hold the worker off at all.
+    assert not window._walk_is_racing()
     for _ in range(10):
         window.show_next()
         app.processEvents()
@@ -8308,6 +8310,15 @@ def test_the_worker_stands_down_while_the_walk_is_detecting_for_itself(
     # a crystal rather than a wait anybody would notice.
     window._walk_detected_at -= WALK_IS_RACING_SECONDS + 0.1
     assert not window._walk_is_racing()
+
+    # And a person stepping through the plate is not racing anything, even
+    # with no pause at all: their steps are further apart than a detection
+    # takes, so there is a core free between them. Held off through those,
+    # the worker took ten detected steps to get ahead of a walk at 0.7 s a
+    # step on the instrument, where it had taken three.
+    window._walk_detected_at = time.monotonic()
+    window._walk_detection_gap = WALK_AT_FULL_SPEED_SECONDS + 0.01
+    assert not window._walk_is_racing(), "a walk at a person's pace is not racing"
     window.close()
     app.processEvents()
 
@@ -8496,5 +8507,52 @@ def test_the_plate_map_redraws_the_wells_that_changed_and_says_the_same(
     app.processEvents()
     assert rebuilds, "the map kept the positions that were removed"
     assert not any(cell.positions for cell in window.plate_map_panel.map._cells.values())
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available")
+def test_the_worker_does_not_take_back_a_boundary_decided_while_it_worked(
+    tmp_path: Path,
+) -> None:
+    """It answers for images nobody has an answer for, and only those.
+
+    The worker reads the images ahead of the walk and hands its boundaries
+    over on a timer. An image it had already detected could be confirmed,
+    or drawn by hand, in the moment between: writing the detection in then
+    takes that back, quietly, just after the person did it. Found by a
+    condition test whose two confirmed wells came back unconfirmed once the
+    worker was allowed to start on a fresh plate at once.
+    """
+    from xtalflow.application.calibration_service import DetectedBoundary
+    from xtalflow.domain import WellBoundary as Boundary
+
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+    )
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    window._calibration_prefetch_stop = True
+    app.processEvents()
+
+    image = window.controller.current_image
+    # Showing the image has already detected its boundary; confirming it is
+    # the act this must not take back.
+    assert window.current_calibration is not None
+    window._accept_current_calibration()
+    confirmed = window.calibration_service.held(image)
+    assert confirmed is not None and confirmed.confirmed
+
+    # What the worker would hand over: the same image, detected again.
+    boundary = Boundary(100.0, 100.0, 40.0, 40.0, 0.9)
+    window._calibration_prefetch_found = [DetectedBoundary(image, boundary)]
+    window._calibration_prefetch_busy = True
+    window._calibration_prefetch_format = window._active_plate_format()
+    window._calibration_prefetch_set = window.project_controller.active_image_set.id
+    window._take_prefetched_calibrations()
+
+    assert window.calibration_service.held(image) == confirmed
     window.close()
     app.processEvents()

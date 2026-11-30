@@ -36,6 +36,41 @@ def _keep_the_error_hook_to_one_test():
         sys.excepthook = original
 
 
+@pytest.fixture(autouse=True)
+def _no_worker_outlives_its_test():
+    """Stop any window's background work when the test that made it ends.
+
+    A window detects its plate's wells ahead of the walk on a thread, and a
+    test that never closes its window leaves that thread running: 192
+    images, about half a minute, into a window nobody is looking at. One per
+    test, all at once, and the suite ends up with a dozen of them competing
+    for the cores the tests are being timed on - and, left running while Qt
+    is torn down, aborting the process outright.
+
+    The program closes its window; the suite often does not, because a test
+    is over when its assertions are.
+    """
+    yield
+    from PyQt5.QtWidgets import QApplication
+
+    application = QApplication.instance()
+    if application is None:
+        return
+    workers = []
+    for widget in application.topLevelWidgets():
+        if not hasattr(widget, "_calibration_prefetch_worker"):
+            continue
+        widget._calibration_prefetch_stop = True
+        widget._crystal_stop_scoring = True
+        workers.append(getattr(widget, "_calibration_prefetch_worker", None))
+        workers.append(getattr(widget, "_crystal_scoring_worker", None))
+    for worker in workers:
+        if worker is not None and worker.is_alive():
+            # One image's detection is about a seventh of a second, and the
+            # door is checked between images.
+            worker.join(timeout=5.0)
+
+
 def pytest_configure(config) -> None:
     """Refuse to run against any folder outside the repository."""
     from xtalflow.settings import DEFAULT_SETTINGS, PROJECT_ROOT

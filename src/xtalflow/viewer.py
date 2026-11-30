@@ -175,6 +175,18 @@ SHARE_CHECK_MILLISECONDS = 60_000
 # with no worker at all. Short enough that a pause to look at a crystal
 # starts it again, long enough that holding the arrow key down keeps it off.
 WALK_IS_RACING_SECONDS = 0.5
+# ... but only while the walk is going at full speed, which is what makes a
+# worker a waste: at full speed the steps come as fast as the detection
+# itself, about a seventh of a second apart, and the worker ends up one
+# image in front of a walk moving just as quickly.
+#
+# A person stepping through a plate is slower than that, and standing down
+# for half a second after each of their steps left the worker a fifth of a
+# second to work in. Measured on the instrument at a step every 0.7 s, it
+# took ten detected steps to get ahead of the walk where it had taken
+# three: five to seven seconds of waiting on every fresh plate, which is
+# the opposite of what detecting ahead is for.
+WALK_AT_FULL_SPEED_SECONDS = 0.3
 
 
 # One wording in one place: it is on a checkbox, in its tooltip, in its
@@ -290,8 +302,13 @@ class ViewerWindow(QMainWindow):
         # and both can come from the walk as easily as from the worker.
         self._calibration_decided: set[str] = set()
         # When the walk last had to detect a well on this thread. While that
+        # Set when the window is closing, which closes its database too.
+        self._closing = False
         # is recent the worker stands down: see WALK_IS_RACING_SECONDS.
         self._walk_detected_at = 0.0
+        # How long the walk took to come from the detection before that,
+        # which is what says whether it is going at full speed.
+        self._walk_detection_gap = float("inf")
         self._calibration_prefetch_restart = QTimer(self)
         self._calibration_prefetch_restart.setSingleShot(True)
         self._calibration_prefetch_restart.setInterval(
@@ -1447,6 +1464,9 @@ class ViewerWindow(QMainWindow):
         self._crystal_scoring_text = ""
         self._plate_map_drawn = False
         self._plate_map_marked_well = None
+        # A plate nothing has been detected on yet: the worker starts at once.
+        self._walk_detected_at = 0.0
+        self._walk_detection_gap = float("inf")
         self._crystal_failed_set = None
         # The services write through the store of one image set, so they go
         # with it, and so does any detection still running for it.
@@ -2400,7 +2420,9 @@ class ViewerWindow(QMainWindow):
         if held is None and not force_detection:
             # About to detect on this thread, or take what the worker has:
             # either way the worker must not be racing the walk from here.
-            self._walk_detected_at = time.monotonic()
+            now = time.monotonic()
+            self._walk_detection_gap = now - self._walk_detected_at
+            self._walk_detected_at = now
             self._calibration_prefetch_restart.start()
         if self._calibration_prefetch_busy and not force_detection:
             # The worker may have this image's boundary in the list the poll
@@ -2814,17 +2836,23 @@ class ViewerWindow(QMainWindow):
         self._calibration_prefetch_poll.start()
 
     def _walk_is_racing(self) -> bool:
-        """True while the walk is detecting wells for itself.
+        """True while the walk is detecting wells for itself, at full speed.
 
         Then there is no spare core to detect ahead on, and a worker that
         went on would be one image in front of the walk - which is the worst
         place to be, because both take the same tenth of a second, so the
         walk reaches each image exactly as the worker starts it and detects
         it again. Standing down leaves the walk exactly as fast as it was
-        before any of this existed, and the moment the walk pauses - to look
-        at a crystal, to place a position - the worker starts again and the
-        rest of the plate is detected ahead of it.
+        before any of this existed.
+
+        At full speed, and not merely moving: a person stepping through a
+        plate leaves most of each step idle, and a worker held off through
+        those idle parts never gets ahead at all. The gap between the last
+        two detections says which it is - a walk at full speed cannot step
+        faster than it detects.
         """
+        if self._walk_detection_gap >= WALK_AT_FULL_SPEED_SECONDS:
+            return False
         return time.monotonic() - self._walk_detected_at < WALK_IS_RACING_SECONDS
 
     def _images_wanting_a_boundary(
@@ -2854,6 +2882,13 @@ class ViewerWindow(QMainWindow):
         # Asked before anything is taken: a worker that let go between two
         # polls has already appended everything it is going to.
         still_working = worker is not None and worker.is_alive()
+        if self._closing:
+            # The window is going and its database with it. What the worker
+            # found belongs to a review nobody is holding open any more, and
+            # a read of a closed database raises - out of a slot, which ends
+            # the process. Let the answers go; the plate keeps what it had.
+            self._end_calibration_prefetch(announce=False)
+            return
         active = self.project_controller.active_image_set
         if (
             plate_format is None
@@ -2868,21 +2903,30 @@ class ViewerWindow(QMainWindow):
             found = results.pop(0)
             lens = plate_format.lens_for(found.image.drop_number)
             service = self._calibration_service_for(lens.physical_diameter_mm)
-            if found.boundary is not None:
-                try:
+            try:
+                if service.held(found.image) is not None:
+                    # Decided on this thread while the worker was working on
+                    # it. The worker is here to answer for images nobody has
+                    # an answer for; writing its detection in now would take
+                    # back a boundary somebody confirmed or drew by hand, and
+                    # it would do it quietly, a moment after they did it.
+                    self._calibration_decided.add(found.image.image_key)
+                    continue
+                if found.boundary is not None:
                     service.record(found.image, found.boundary)
-                except ReviewPersistenceError as error:
-                    # Keeping them is the whole point, so stop rather than
-                    # detect a plate's worth with nowhere to put it.
-                    self._calibration_prefetch_stop = True
-                    operations_log.problem(
-                        "well-prefetch-not-kept", reason=str(error)
-                    )
-                    break
-            elif found.about_the_image:
-                service.refuse(found.image.image_key, found.refusal)
-            else:
-                continue  # The share said nothing about this image.
+                elif found.about_the_image:
+                    service.refuse(found.image.image_key, found.refusal)
+                else:
+                    continue  # The share said nothing about this image.
+            except ReviewPersistenceError as error:
+                # Keeping them is the whole point, so stop rather than detect
+                # a plate's worth with nowhere to put it. Reading is in here
+                # too: this runs on a timer, and after the window has closed
+                # its database is closed as well. An error let out of a slot
+                # ends the process.
+                self._calibration_prefetch_stop = True
+                operations_log.problem("well-prefetch-not-kept", reason=str(error))
+                break
             self._calibration_decided.add(found.image.image_key)
         if still_working and not self._calibration_prefetch_stop:
             return
@@ -3361,7 +3405,12 @@ class ViewerWindow(QMainWindow):
         self._crystal_stop_scoring = True
         # The same for detecting wells ahead of the walk: told to stop, it
         # stops before the next image rather than at the end of the plate.
+        # Its poll goes on running, as scoring's does, because it is what
+        # notices the worker let go. What it must not do now is touch the
+        # database: see _take_prefetched_calibrations.
         self._calibration_prefetch_stop = True
+        self._closing = True
+        self._calibration_prefetch_restart.stop()
         for editor in tuple(self.experiments._editors.values()):
             self.experiments._leave_experiment(editor)
         while self.controller is not None:

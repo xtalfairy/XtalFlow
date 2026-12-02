@@ -9266,3 +9266,72 @@ def test_cancelling_the_root_password_mounts_nothing(
     assert window._root_password is None
     window.close()
     app.processEvents()
+
+
+def test_a_share_that_drops_mid_session_is_paid_for_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The first read after a drop pays the share's timeout; the rest do not.
+
+    A share that dies after a good reading is in no reading yet, and the
+    readings come round once a minute. Every plate opened in that minute
+    paid the share's own ten-second timeout to be told what the click
+    before it had already found out. The window learns it from the failure
+    instead of waiting for the next reading.
+    """
+    app = QApplication.instance() or QApplication([])
+    share = _share_with_one_plate(tmp_path / "share")
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    # Let the window's own first reading land before the share is taken away:
+    # a share whose look is still out is deliberately not looked at again,
+    # and a look still inside the system's mount table would make the reading
+    # below report "not answering" for a share that is there.
+    _wait_for_share_reading(app, window)
+    assert window.image_share_is_answering(), "a readable folder is answering"
+
+    # The share dies. Nothing has read it since, so nothing knows.
+    asked = []
+    answers = Path.is_dir
+
+    def is_dir(self: Path) -> bool:
+        if self == share or share in self.parents:
+            # The share's own folder is asked by the readings the panel
+            # makes off this thread, as often as they come round. Only what
+            # was asked about a plate was asked by the read under test.
+            if self != share:
+                asked.append(self)
+            raise OSError(112, "Host is down")
+        return answers(self)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+
+    with pytest.raises(ImageSourceUnavailable):
+        window.repository.load_plate("1070")
+    paid = len(asked)
+    assert paid, "the first read has to ask - that is how it finds out"
+
+    # And now it knows, without a reading having come round.
+    assert not window.image_share_is_answering()
+    for _ in range(3):
+        with pytest.raises(ImageSourceUnavailable):
+            window.repository.load_plate("1070")
+    assert len(asked) == paid, (
+        f"it asked the dead share {len(asked) - paid} more times"
+    )
+
+    # A reading that finds the share there takes it back: a share that comes
+    # back is not shut out by what it did while it was away.
+    monkeypatch.setattr(Path, "is_dir", answers)
+    for _ in range(20):
+        window._look_at_shares_once(0.5)
+        app.processEvents()
+        if window.image_share_is_answering():
+            break
+    assert window.image_share_is_answering()
+    assert window.repository.load_plate("1070").plate_code == "1070"
+    window.close()
+    app.processEvents()

@@ -78,6 +78,22 @@ class RockMakerImageRepository:
         # Whether the share is answering at all, from whoever is already
         # asking it off the window's thread. See _refuse_while_share_is_away.
         self.share_is_answering = share_is_answering
+        # Told when a read of the share failed on the share's own account, so
+        # that whoever answers the question above can learn it from the
+        # failure instead of from a reading that has not come round yet.
+        # Called on whatever thread was reading, so it must only record.
+        self.share_failed: Callable[[], None] | None = None
+
+    def _share_has_failed(self) -> None:
+        """Say that the share itself would not be read. Never for a refusal.
+
+        A refusal is this object repeating what it was told; a failure is
+        news. Told apart because the news is what lets the next read be
+        refused at once: with the share gone mid-session, the first read
+        pays its ten seconds and every one after it is free.
+        """
+        if self.share_failed is not None:
+            self.share_failed()
 
     def _refuse_while_share_is_away(self) -> None:
         """Say no without asking, while the share is known not to answer.
@@ -120,6 +136,7 @@ class RockMakerImageRepository:
             with os.scandir(directory) as entries:
                 return tuple(entries)
         except OSError as error:
+            self._share_has_failed()
             raise ImageSourceUnavailable(self.root, str(error)) from error
 
     def _explain_missing(self, path: Path, plate_code: str = "") -> Exception:
@@ -134,10 +151,13 @@ class RockMakerImageRepository:
         except ImageSourceUnavailable as away:
             return away
         except OSError as error:
+            self._share_has_failed()
             return ImageSourceUnavailable(self.root, str(error))
         if not root_is_there:
+            self._share_has_failed()
             return ImageSourceUnavailable(self.root, "the folder is missing")
         if self.require_network_mount and not is_network_mount(self.root, self.mount_table):
+            self._share_has_failed()
             return ImageSourceUnavailable(self.root, "the network share is not mounted")
         missing = PlateImagesNotFoundError(f"plate directory does not exist: {path}")
         missing.plate_code = plate_code
@@ -169,8 +189,18 @@ class RockMakerImageRepository:
         shard_dir = self.root / shard
         underscored = shard_dir / f"plateID_{code}"
         compact = shard_dir / f"plateID{code}"
-        if underscored.is_dir() or not compact.is_dir():
-            return underscored
+        # Guarded, because these two are the first thing a read of any plate
+        # does and the share answers them with EHOSTDOWN after ten seconds
+        # when it is gone. Unguarded, that came out as a bare OSError -
+        # "[Errno 112] Host is down" where the window wanted to say the
+        # share could not be read - and, worse, said nothing to anybody, so
+        # the next plate opened paid the same ten seconds again.
+        try:
+            if underscored.is_dir() or not compact.is_dir():
+                return underscored
+        except OSError as error:
+            self._share_has_failed()
+            raise ImageSourceUnavailable(self.root, str(error)) from error
         return compact
 
     def load_plate(self, plate_code: str | int, profile: str = "profileID_1") -> PlateImages:

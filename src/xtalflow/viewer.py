@@ -355,6 +355,9 @@ class ViewerWindow(QMainWindow):
         self._plate_listing_poll.setInterval(200)
         self._plate_listing_poll.timeout.connect(self._take_plate_listings)
         self._share_check_busy = False
+        # Set when a read of the image share failed on the share's own
+        # account. See _note_the_share_failed.
+        self._share_dropped = False
         # Root's password for mounting, if this site's commands need it and
         # somebody has given it. Memory only, for this window's life.
         self._root_password: str | None = None
@@ -364,6 +367,7 @@ class ViewerWindow(QMainWindow):
         # ten seconds a call to be told so. See image_share_is_answering.
         if self.repository.share_is_answering is None:
             self.repository.share_is_answering = self.image_share_is_answering
+            self.repository.share_failed = self._note_the_share_failed
         self._share_worker: threading.Thread | None = None
         self._share_found: dict = {}
         # One poll timer for the life of the window, not one per reading: a
@@ -3311,6 +3315,10 @@ class ViewerWindow(QMainWindow):
                         path=state.path,
                         detail=state.detail,
                     )
+        if any(state.key == IMAGE_SHARE and state.exists for state in states):
+            # The share answered a reading, so whatever a read of it made of
+            # it before is out of date.
+            self._share_dropped = False
         self._share_states = states
         self.workspace_sidebar.show_share_states(states)
         if changed:
@@ -3351,6 +3359,8 @@ class ViewerWindow(QMainWindow):
         image_share = tuple(
             state for state in states if state.key == IMAGE_SHARE
         )
+        if image_share and image_share[0].exists:
+            self._share_dropped = False
         if image_share:
             self._share_states = image_share + tuple(
                 state for state in self._share_states if state.key != IMAGE_SHARE
@@ -3371,17 +3381,39 @@ class ViewerWindow(QMainWindow):
         root = getattr(self.repository, "root", None)
         return Path(root) if root is not None else None
 
+    def _note_the_share_failed(self) -> None:
+        """A read of the image share failed. Record it; touch nothing.
+
+        Called from inside the repository, on whatever thread was reading,
+        so it may only set this flag - no widget, no timer, no database.
+
+        What it buys: a share that drops in the middle of a session is not
+        in any reading yet, and the readings come round once a minute, so
+        every plate opened in that minute paid the share's own ten-second
+        timeout to be told what the click before it had already found out.
+        Now the first one pays it and the rest are refused at once. Cleared
+        by the next reading that finds the share there, so a share that
+        comes back is not shut out by what it did while it was away.
+        """
+        self._share_dropped = True
+
     def image_share_is_answering(self) -> bool:
-        """Whether the last reading found the image share answering at all.
+        """Whether the image share is answering at all, as far as is known.
 
         Not whether it is mounted: a site that keeps its images in a folder
         of its own is answering, and so is a test. What this rules out is
         the share that has stopped answering, where one ``is_dir`` costs ten
         seconds and the thread that draws would pay it.
 
+        A read that failed counts, and counts first: it is newer than any
+        reading, and it is the share's own answer rather than a reading of
+        the folder it is mounted on.
+
         Unknown reads as answering, so a read that would have worked is
         never refused on a guess.
         """
+        if self._share_dropped:
+            return False
         for state in self._share_states:
             if state.key == IMAGE_SHARE:
                 return state.exists

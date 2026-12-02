@@ -320,3 +320,31 @@ def test_a_share_that_is_answering_is_read_as_it_always_was(tmp_path: Path) -> N
 
     with pytest.raises(PlateImagesNotFoundError, match="plate directory does not exist"):
         repository.available_batches("2071")
+
+
+def test_a_share_that_dies_while_a_plate_is_being_found_says_which_share(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The first two calls of any read are the ones the share answers slowest.
+
+    Finding a plate's folder asks whether each of its two spellings is a
+    directory, and on a dropped cifs mount each answer is EHOSTDOWN ten
+    seconds later. Unguarded they came out as a bare OSError - "[Errno 112]
+    Host is down" where the window wanted to name the share - and told
+    nobody, so the next plate read paid the ten seconds over again.
+    """
+    told = []
+    repository = RockMakerImageRepository(tmp_path)
+    repository.share_failed = lambda: told.append(True)
+
+    def is_dir(self: Path) -> bool:
+        raise OSError(112, "Host is down")
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+
+    with pytest.raises(ImageSourceUnavailable) as raised:
+        repository.plate_directory("1070")
+
+    assert str(tmp_path) in str(raised.value)
+    assert "Host is down" in raised.value.reason
+    assert told, "nothing was told the share had failed"

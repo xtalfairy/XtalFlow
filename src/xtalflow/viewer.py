@@ -101,7 +101,12 @@ from xtalflow.infrastructure import (
 )
 from xtalflow.infrastructure.instrument_config import load_instrument_destinations
 from xtalflow.infrastructure import operations_log
-from xtalflow.infrastructure.mounts import IMAGE_SHARE, ShareReader, ShareState
+from xtalflow.infrastructure.mounts import (
+    IMAGE_SHARE,
+    LOOK_DEADLINE_SECONDS,
+    ShareReader,
+    ShareState,
+)
 from xtalflow.infrastructure.examples import load_examples
 from xtalflow.infrastructure.user_preferences import JsonUserPreferencesStore
 from xtalflow.presentation import ProjectImageSetListModel
@@ -167,6 +172,13 @@ T = TypeVar("T")
 # anyone, so often enough to notice before the next save, and rarely enough
 # that a slow mount is not being asked constantly.
 SHARE_CHECK_MILLISECONDS = 60_000
+# How long the window waits for its first reading of the shares, before it
+# opens the plate it had open last. Shorter than the usual deadline because
+# the whole of startup waits on it, and long enough for a share that is
+# merely slow to answer. A share still out when it ends reads as away, and
+# the plate is then opened from what is already known instead of waiting on
+# the share for ten seconds a read.
+STARTUP_SHARE_LOOK_SECONDS = 2.0
 # How long after the walk has detected a well for itself the worker stays
 # out of the way. The two go through the same images in the same order and
 # at the same speed, so a worker running alongside a walk that is detecting
@@ -338,6 +350,11 @@ class ViewerWindow(QMainWindow):
         self._plate_listing_poll.timeout.connect(self._take_plate_listings)
         self._share_check_busy = False
         self._share_reader = ShareReader()
+        # Everything that reads the share goes through the repository, and
+        # from here on it refuses while the share is away instead of waiting
+        # ten seconds a call to be told so. See image_share_is_answering.
+        if self.repository.share_is_answering is None:
+            self.repository.share_is_answering = self.image_share_is_answering
         self._share_worker: threading.Thread | None = None
         self._share_found: dict = {}
         # One poll timer for the life of the window, not one per reading: a
@@ -366,6 +383,11 @@ class ViewerWindow(QMainWindow):
         container.setLayout(layout)
         self.setCentralWidget(container)
 
+        # Before the plate: opening the last project reads the share, and a
+        # share that is away takes ten seconds to say so. Asked first, and
+        # off this thread with a deadline, startup is bounded by the deadline
+        # whatever the share is doing.
+        self._look_at_shares_once()
         self._build_target_summary_dock()
         self._build_status_bar()
         self._connect_signals()
@@ -3174,6 +3196,56 @@ class ViewerWindow(QMainWindow):
             # freezing the window for as long as the dead one takes to answer.
             self.experiments.shares_were_read()
 
+    def _look_at_shares_once(self, deadline_seconds: float | None = None) -> None:
+        """Read the image share now, waiting at most the startup deadline.
+
+        Through the window's own reader, so a share whose look is still out
+        when this ends is not asked again by the readings that follow: the
+        look that is already out answers for it when it returns.
+
+        Only the image share's answer is waited for, and only its answer is
+        kept. The ECHO PC is switched off most days on purpose, and a
+        reading taken because a plate is about to be read must not carry its
+        deadline - nor say on the way past that an instrument is away, which
+        is the panel's reading to make and is made a moment later.
+
+        ``deadline_seconds`` is the reader's own where a person is waiting
+        on the answer and would rather wait than be refused.
+        """
+        if deadline_seconds is None:
+            deadline_seconds = STARTUP_SHARE_LOOK_SECONDS
+        try:
+            states = self._share_reader.read(
+                self.settings, deadline_seconds, wait_for=(IMAGE_SHARE,)
+            )
+        except OSError:
+            # A mount table that cannot be read. Nothing is known, which
+            # reads as answering, which is what was true before this call.
+            return
+        image_share = tuple(
+            state for state in states if state.key == IMAGE_SHARE
+        )
+        if image_share:
+            self._share_states = image_share + tuple(
+                state for state in self._share_states if state.key != IMAGE_SHARE
+            )
+
+    def image_share_is_answering(self) -> bool:
+        """Whether the last reading found the image share answering at all.
+
+        Not whether it is mounted: a site that keeps its images in a folder
+        of its own is answering, and so is a test. What this rules out is
+        the share that has stopped answering, where one ``is_dir`` costs ten
+        seconds and the thread that draws would pay it.
+
+        Unknown reads as answering, so a read that would have worked is
+        never refused on a guess.
+        """
+        for state in self._share_states:
+            if state.key == IMAGE_SHARE:
+                return state.exists
+        return True
+
     def share_is_mounted(self, key: str) -> bool:
         """Whether the last reading found this share mounted.
 
@@ -3578,6 +3650,18 @@ class ViewerWindow(QMainWindow):
                 attempts += 1
                 if self._ask_to_try_again(error, attempts) != QMessageBox.Retry:
                     return None
+                # The refusal may have come from the last reading of the
+                # shares rather than from the share itself. Without a fresh
+                # one, Retry is answered by the same reading that just said
+                # no, and the share could be back for minutes before the
+                # window would try it.
+                self._run_in_background(
+                    "Checking the image share…",
+                    # The reader's own deadline, not startup's: the user is
+                    # waiting on this answer and would rather wait a moment
+                    # longer than be refused by a share that is merely slow.
+                    lambda: self._look_at_shares_once(LOOK_DEADLINE_SECONDS),
+                )
 
     def _ask_to_try_again(self, error: ImageSourceUnavailable, attempts: int) -> int:
         reason = error.reason.rstrip(".")

@@ -227,3 +227,52 @@ def test_a_third_station_gets_its_own_lamp_and_its_own_reason(
     # The stations that answered are not dragged down with it.
     assert by_key["shifter1"].state == "ok"
     assert by_key["shifter2"].state == "ok"
+
+
+def test_a_reading_taken_for_one_share_does_not_wait_for_the_rest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Waiting for the image share must not mean waiting for the ECHO PC.
+
+    The ECHO PC is switched off most days on purpose, and its mountpoint
+    then takes ten seconds to answer. A reading taken because a plate is
+    about to be read waits for the image share and no other, or every
+    startup carries the deadline of a machine nobody meant to use.
+
+    The shares not waited for are still looked at; the look that is out
+    answers for them when it returns, and until then they read as away -
+    which is what not knowing has to read as everywhere else here too.
+    """
+    from dataclasses import replace
+
+    from xtalflow.settings import DEFAULT_SETTINGS, standard_instruments
+
+    image = tmp_path / "rmserver"
+    image.mkdir()
+    slow = tmp_path / "echo650"
+    slow.mkdir()
+    settings = replace(
+        DEFAULT_SETTINGS,
+        rmserver_root=image,
+        instruments=standard_instruments(slow, tmp_path, tmp_path),
+    )
+    answers = Path.is_dir
+
+    def is_dir(self: Path) -> bool:
+        if self == slow:
+            time.sleep(2.0)
+        return answers(self)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: True)
+    reader = mounts.ShareReader()
+
+    started = time.monotonic()
+    states = reader.read(settings, wait_for=(mounts.IMAGE_SHARE,))
+    waited = time.monotonic() - started
+
+    assert waited < 1.0, f"it waited {waited:.2f} s for a share nobody asked about"
+    by_key = {state.key: state for state in states}
+    assert by_key["rmserver"].mounted, "the share that was asked for was not read"
+    assert by_key["echo650"].detail == mounts.NOT_ANSWERING
+    assert not by_key["echo650"].exists, "not knowing has to read as away"

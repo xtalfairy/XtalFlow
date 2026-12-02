@@ -279,3 +279,44 @@ def test_a_folder_is_read_once_and_not_asked_about_again() -> None:
     # One per well for the profile folder, and the batch folder itself. The
     # 192 images and the 96 well folders are not asked about at all.
     assert asked["stat"] <= 100, f"{asked['stat']} calls for 192 images"
+
+
+def test_a_share_known_to_be_away_is_refused_without_being_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is asked of the filesystem while the share is known away.
+
+    The ten seconds a dropped cifs mount takes to answer one ``is_dir`` is
+    the whole defect: paid on the thread that draws, at every plate opened
+    and every step of the walk, to be told what the last reading of the
+    shares already said. So the test is not that it fails fast - it is that
+    it does not ask.
+    """
+    plate = tmp_path / "70" / "plateID_1070" / "batchID_3"
+    plate.mkdir(parents=True)
+    repository = RockMakerImageRepository(tmp_path, share_is_answering=lambda: False)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the share was asked while it was known to be away")
+
+    monkeypatch.setattr(Path, "is_dir", refuse)
+    monkeypatch.setattr(rmserver.os, "scandir", refuse)
+
+    for ask in (
+        lambda: repository.plate_directory("1070"),
+        lambda: repository.load_plate("1070"),
+        lambda: repository.load_plate_batch("1070", 3),
+        lambda: repository.available_batches("1070"),
+        lambda: repository.available_profiles("1070", 3),
+    ):
+        with pytest.raises(ImageSourceUnavailable) as raised:
+            ask()
+        assert raised.value.reason == "the share is not answering"
+
+
+def test_a_share_that_is_answering_is_read_as_it_always_was(tmp_path: Path) -> None:
+    """The gate is shut by a reading, never by the absence of one."""
+    repository = RockMakerImageRepository(tmp_path, share_is_answering=lambda: True)
+
+    with pytest.raises(PlateImagesNotFoundError, match="plate directory does not exist"):
+        repository.available_batches("2071")

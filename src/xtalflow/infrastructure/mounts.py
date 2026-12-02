@@ -211,8 +211,28 @@ class ShareReader:
         self._looking: dict[str, threading.Thread] = {}
         self._answers: dict[str, ShareState] = {}
 
-    def read(self, settings) -> tuple[ShareState, ...]:
-        """Look at every share, waiting at most the deadline for the lot."""
+    def read(
+        self,
+        settings,
+        deadline_seconds: float | None = None,
+        wait_for: tuple[str, ...] | None = None,
+    ) -> tuple[ShareState, ...]:
+        """Look at every share, waiting at most the deadline for the lot.
+
+        ``deadline_seconds`` shortens the wait for one reading. The window
+        takes one before it opens a plate, where the whole of startup is
+        waiting on it, and the usual deadline is longer than startup should
+        be. A share still out when the reading ends is reported as not
+        answering and is not looked at again until its look returns, so a
+        shorter wait here costs nothing later.
+
+        ``wait_for`` names the shares worth waiting for. Every share is
+        still looked at, but a reading taken because one of them is about to
+        be read must not be held up by the others: the ECHO PC is switched
+        off most days on purpose, and waiting for it would put its deadline
+        into startup for everybody. A share not waited for is reported as
+        not answering, as any share whose look is still out is.
+        """
         wanted = _shares_wanted(settings)
         table = _MountTable()
         started = []
@@ -227,9 +247,12 @@ class ShareReader:
                 name=f"xtalflow-share-{key}", daemon=True,
             )
             self._looking[key] = thread
-            started.append(thread)
+            if wait_for is None or key in wait_for:
+                started.append(thread)
             thread.start()
-        deadline = time.monotonic() + self._deadline
+        deadline = time.monotonic() + (
+            self._deadline if deadline_seconds is None else deadline_seconds
+        )
         for thread in started:
             thread.join(max(0.0, deadline - time.monotonic()))
         with self._lock:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from xtalflow.domain import CrystalImage, PlateImages
@@ -67,12 +68,38 @@ class RockMakerImageRepository:
         root: Path | str,
         require_network_mount: bool = False,
         mount_table: str | None = None,
+        share_is_answering: "Callable[[], bool] | None" = None,
     ) -> None:
         self.root = Path(root).expanduser()
         # Operating installations read a mounted share; a folder in its place
         # means the share is gone, not that every plate has been deleted.
         self.require_network_mount = require_network_mount
         self.mount_table = mount_table
+        # Whether the share is answering at all, from whoever is already
+        # asking it off the window's thread. See _refuse_while_share_is_away.
+        self.share_is_answering = share_is_answering
+
+    def _refuse_while_share_is_away(self) -> None:
+        """Say no without asking, while the share is known not to answer.
+
+        One ``is_dir`` on a dropped cifs mount returns EHOSTDOWN after ten
+        seconds exactly, and the caller is usually the thread that draws:
+        opening a plate froze the window for ten seconds, and a step of the
+        walk for ten more. The ten seconds buy nothing - the answer is the
+        same answer the share gave the last time anything asked it.
+
+        So the one caller that can afford to wait does the asking: the
+        window reads every share on worker threads with a deadline, for the
+        lamps in its panel, and hands that reading in here. Refusing from it
+        costs nothing and cannot block.
+
+        Unknown reads as answering. A guess may never refuse a read that
+        would have worked, and no reading has come back yet when the window
+        is still being built.
+        """
+        answering = self.share_is_answering
+        if answering is not None and not answering():
+            raise ImageSourceUnavailable(self.root, "the share is not answering")
 
     def _entries(self, directory) -> tuple[os.DirEntry, ...]:
         """A folder's contents; a share that drops mid-read says so.
@@ -88,6 +115,7 @@ class RockMakerImageRepository:
         Takes a Path or an entry from another listing: an entry carries its
         own path, which is what lets a batch folder found here be read here.
         """
+        self._refuse_while_share_is_away()
         try:
             with os.scandir(directory) as entries:
                 return tuple(entries)
@@ -101,7 +129,10 @@ class RockMakerImageRepository:
         window can say which plate is not there rather than quoting a path.
         """
         try:
+            self._refuse_while_share_is_away()
             root_is_there = self.root.is_dir()
+        except ImageSourceUnavailable as away:
+            return away
         except OSError as error:
             return ImageSourceUnavailable(self.root, str(error))
         if not root_is_there:
@@ -133,6 +164,7 @@ class RockMakerImageRepository:
 
     def plate_directory(self, plate_code: str | int) -> Path:
         code = str(plate_code).strip()
+        self._refuse_while_share_is_away()
         shard = self.shard_for(code)
         shard_dir = self.root / shard
         underscored = shard_dir / f"plateID_{code}"

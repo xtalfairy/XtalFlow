@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PyQt5.QtCore import QRect, QRectF, QTimer, Qt, pyqtSignal
@@ -417,7 +418,13 @@ class ImagePathStatusLabel(QLabel):
             self._full_text = "Image: —"
             self.setToolTip("No image loaded")
         else:
-            absolute_path = str(path.resolve())
+            # abspath, not resolve: resolve walks the path one component at a
+            # time, asking the filesystem about each, and an image on the
+            # share is sixty-three of those calls - on the thread that draws,
+            # at every step of the walk, and ten seconds a call with the
+            # share away. Nothing here needs the symlinks followed; the path
+            # worth showing is the path the image was found at.
+            absolute_path = os.path.abspath(path)
             self._full_text = f"Image: {absolute_path}"
             self.setToolTip(absolute_path)
         self._refresh_text()

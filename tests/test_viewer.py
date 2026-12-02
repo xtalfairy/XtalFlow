@@ -7949,8 +7949,15 @@ def test_the_eliding_label_does_not_ratchet_itself_shut() -> None:
     label = window.review_summary_label
     sentence = "F07a · ✓ Well boundary confirmed · auto, outline fit 95%"
 
-    label.setText(sentence)
-    app.processEvents()
+    # Settled, and then the baseline: the row is still finding its widths on
+    # the first pass - the panel beside it has lamps whose share has not
+    # answered yet - and the first width is wider than the row ends up.
+    # Taken there, the baseline is a width nothing keeps, and the settling
+    # itself reads as the ratchet. A ratchet shrinks at every telling, so it
+    # is still caught from a baseline that has stopped moving.
+    for _ in range(3):
+        label.setText(sentence)
+        app.processEvents()
     first = label.width()
 
     # Whatever it managed to draw, it must still ask for the whole thing.
@@ -8739,3 +8746,111 @@ def test_the_selected_wells_dock_says_when_it_is_still_missing_a_plate(
     assert window.target_summary_dock.windowTitle() == "Selected wells"
     window.close()
     app.processEvents()
+
+
+def test_the_window_asks_the_shares_before_it_opens_the_plate_it_had_open(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A dead image share is asked once, by the reading, and not per plate.
+
+    Opening the project that was open last reads its plate off the share,
+    and a dropped cifs mount answers one ``is_dir`` after ten seconds
+    exactly - so startup waited ten seconds to be told what one reading of
+    the shares would have said, and every plate opened afterwards waited
+    ten more. The reading comes first now, off this thread and with a
+    deadline, and the plate is opened from what is known.
+    """
+    from xtalflow.domain import Project
+
+    app = QApplication.instance() or QApplication([])
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    project = Project.create("Dead share")
+    project.add_image_set(
+        "1070", 5947, "profileID_1", "1070:5947:1:1:profileID_1",
+        SWISSCI_MIDI_3_LENS.id, SWISSCI_MIDI_3_LENS.version,
+    )
+    store.workspace.save_project(project)
+    store.workspace.save_last_open_project(project.id)
+    share = tmp_path / "share"
+    share.mkdir()
+    settings = replace(DEFAULT_SETTINGS, rmserver_root=share)
+
+    asked: list[Path] = []
+    answers = Path.is_dir
+
+    def is_dir(self: Path) -> bool:
+        if self == share or share in self.parents:
+            asked.append(self)
+            raise OSError(112, "Host is down")
+        return answers(self)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    window = ViewerWindow(RockMakerImageRepository(share), store, settings=settings)
+
+    assert window.project_controller.active_project.id == project.id
+    assert window.controller is None
+    assert "unavailable" in window.review_summary_label.full_text().lower()
+    # The share's own folder is asked, off this thread and in parallel with
+    # every other share, as often as the panel's readings come round. What
+    # must not happen is a plate being asked for: that is the ten seconds,
+    # and it is on the thread that draws.
+    plates = [str(path) for path in asked if path != share]
+    assert plates == [], f"a plate was asked for while the share was away: {plates}"
+    assert share in asked, "the share was never looked at"
+
+    assert not window.image_share_is_answering()
+    window.close()
+    app.processEvents()
+
+
+def test_a_share_the_panel_found_away_is_not_asked_again_by_a_plate_read(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The window's reading is the repository's answer, not a second look."""
+    app = QApplication.instance() or QApplication([])
+    share = _share_with_one_plate(tmp_path / "share")
+    window = ViewerWindow(
+        RockMakerImageRepository(share), SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    )
+    assert window.image_share_is_answering(), "a readable folder is answering"
+    assert window.repository.load_plate("1070").plate_code == "1070"
+
+    window._share_states = (
+        mounts.ShareState(
+            mounts.IMAGE_SHARE, "RMServer", share, False, "Host is down", exists=False
+        ),
+    )
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the share was asked after it was found away")
+
+    monkeypatch.setattr(Path, "is_dir", refuse)
+    monkeypatch.setattr("xtalflow.infrastructure.rmserver.os.scandir", refuse)
+    with pytest.raises(ImageSourceUnavailable):
+        window.repository.load_plate("1070")
+    window.close()
+    app.processEvents()
+
+
+def test_the_image_path_line_does_not_walk_the_path(monkeypatch) -> None:
+    """Showing a path must not ask the share about every folder in it.
+
+    ``Path.resolve`` walks a path one component at a time, and an image on
+    the beamline share is sixty-three calls - on the thread that draws, at
+    every step of the walk, and ten seconds a call with the share away.
+    """
+    from xtalflow.ui.review_widgets import ImagePathStatusLabel
+
+    app = QApplication.instance() or QApplication([])
+    label = ImagePathStatusLabel()
+    monkeypatch.setattr(
+        Path, "resolve", lambda self, *args, **kwargs: _never("resolved the path")
+    )
+
+    label.set_image_path(Path("/smbmount/rmserver/70/plateID_1070/d1_r1_ef.jpg"))
+
+    assert label.toolTip() == "/smbmount/rmserver/70/plateID_1070/d1_r1_ef.jpg"
+
+
+def _never(reason: str):
+    raise AssertionError(reason)

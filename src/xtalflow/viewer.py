@@ -99,13 +99,18 @@ from xtalflow.infrastructure import (
     RockMakerImageRepository,
     SQLiteReviewStore,
 )
-from xtalflow.infrastructure.instrument_config import load_instrument_destinations
+from xtalflow.infrastructure.instrument_config import (
+    load_instrument_destinations,
+    load_mount_commands,
+)
 from xtalflow.infrastructure import operations_log
 from xtalflow.infrastructure.mounts import (
     IMAGE_SHARE,
     LOOK_DEADLINE_SECONDS,
+    MountAttempt,
     ShareReader,
     ShareState,
+    mount_share,
 )
 from xtalflow.infrastructure.examples import load_examples
 from xtalflow.infrastructure.user_preferences import JsonUserPreferencesStore
@@ -3104,11 +3109,77 @@ class ViewerWindow(QMainWindow):
         self._prefetch_calibrations_when_free()
 
     def _share_pressed(self, key: str) -> None:
-        """Say what the last reading found, then look again."""
+        """Say what the last reading found, then mount it or look again.
+
+        A lamp that is green is a reading and nothing to act on, so it is
+        read again and that is all. A lamp that is red is the one thing
+        anybody wants to do about it - mount the share - and this site has
+        written down the command for it, or it has not.
+
+        Only when asked, never on a timer: mounting a host that is switched
+        off waits for the CIFS connect timeout, and the ECHO PC is switched
+        off most days on purpose.
+        """
         detail = self.workspace_sidebar.share_state_detail(key)
-        if detail:
-            self.status_message_label.show_message(detail, 8000)
+        state = next(
+            (item for item in self._share_states if item.key == key), None
+        )
+        command = self.settings.mount_command(key)
+        if command is None or state is None or state.mounted:
+            if detail:
+                self.status_message_label.show_message(detail, 8000)
+            self._check_shares()
+            return
+        self._mount_share(state, command)
+
+    def _mount_share(self, state: ShareState, command) -> None:
+        """Run the site's mount command for one share, then read it again.
+
+        What the command did and what is now mounted are two questions. The
+        reading afterwards answers the second, and it is the one the lamp
+        shows: a command can exit 0 having mounted something else, and a
+        share can be mounted and still not answer.
+        """
+        self.status_message_label.show_message(f"Mounting {state.label}…", 0)
+        try:
+            attempt = self._run_in_background(
+                f"Mounting {state.label}…",
+                lambda: mount_share(command, state.path),
+            )
+        except OSError as error:
+            attempt = MountAttempt(state.key, False, str(error), 0.0)
+        # The share, the mountpoint, how it ended and how long it took. Never
+        # the command or anything it said: this site's command carries the
+        # share's password on its own command line, and a log is read by
+        # more people and kept for longer than a screen.
+        operations_log.event(
+            "share-mount",
+            key=state.key,
+            path=state.path,
+            ran=attempt.ran,
+            status=attempt.exit_status,
+            seconds=round(attempt.seconds, 2),
+        )
+        self._look_at_shares_once(LOOK_DEADLINE_SECONDS)
         self._check_shares()
+        if attempt.ran and self.share_is_mounted(state.key):
+            self.status_message_label.show_message(f"{state.label} is mounted", 8000)
+            return
+        if attempt.ran:
+            self.status_message_label.show_message(
+                f"{state.label}: the mount command succeeded, but the folder is "
+                "still not a mounted share",
+                12000,
+            )
+            return
+        QMessageBox.warning(
+            self, f"{state.label} was not mounted",
+            f"{state.label} was not mounted.\n\n{state.path}\n"
+            f"{attempt.detail[:1].upper() + attempt.detail[1:]}\n\n"
+            "Mounting needs root on this computer. If this is a permission "
+            "refusal, the administrator has to allow the one command - "
+            "XtalFlow cannot mount the share itself.",
+        )
 
     def _check_shares(self) -> None:
         """Read every share off this thread and mark the panel's buttons.
@@ -3919,6 +3990,9 @@ def settings_from_arguments(args: argparse.Namespace) -> ApplicationSettings:
     configured = load_instrument_destinations(args.mxlive_config)
     if configured is not None:
         settings = replace(settings, instruments=configured)
+    settings = replace(
+        settings, mount_commands=load_mount_commands(args.mxlive_config)
+    )
     for instrument_id, directory in (
         (ECHO_650, args.echo_dir),
         (SHIFTER_0, args.shifter0_dir),

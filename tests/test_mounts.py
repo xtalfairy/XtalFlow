@@ -276,3 +276,97 @@ def test_a_reading_taken_for_one_share_does_not_wait_for_the_rest(
     assert by_key["rmserver"].mounted, "the share that was asked for was not read"
     assert by_key["echo650"].detail == mounts.NOT_ANSWERING
     assert not by_key["echo650"].exists, "not knowing has to read as away"
+
+
+def test_a_share_already_mounted_is_not_mounted_again(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A share can be mounted and still not answer; mounting it again stacks.
+
+    It has happened on the beamline's own machine: the by-hand script was
+    re-run without an umount and the image share stands mounted twice. The
+    lamp is red because the host is off, which is not something a second
+    mount fixes - it only leaves two to take down instead of none.
+    """
+    from xtalflow.settings import MountCommand
+
+    ran = []
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: True)
+    monkeypatch.setattr(
+        mounts.subprocess, "run", lambda *args, **kwargs: ran.append(args)
+    )
+
+    attempt = mounts.mount_share(MountCommand("rmserver", ("true",)), tmp_path)
+
+    assert ran == [], "it ran the mount command on a mountpoint already mounted"
+    assert not attempt.ran
+    assert "already mounted" in attempt.detail
+    assert "taken down first" in attempt.detail
+
+
+def test_a_mount_command_is_run_without_a_shell_and_without_input(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No shell, and no stdin: a sudo prompt must fail, not wait for ever.
+
+    A GUI has nothing to answer a password prompt with. Given a terminal it
+    would hold a worker thread for as long as the window is open; given
+    nothing it fails at once and the message can say what the administrator
+    has to allow.
+    """
+    from xtalflow.settings import MountCommand
+
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: False)
+    seen = {}
+
+    class Finished:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def run(argv, **kwargs):
+        seen["argv"] = argv
+        seen.update(kwargs)
+        return Finished()
+
+    monkeypatch.setattr(mounts.subprocess, "run", run)
+
+    attempt = mounts.mount_share(
+        MountCommand("echo650", ("sudo", "-n", "xtalflow-mount", "echo 650")), tmp_path
+    )
+
+    assert seen["argv"] == ["sudo", "-n", "xtalflow-mount", "echo 650"], (
+        "the mountpoint with a space in it was split"
+    )
+    assert "shell" not in seen, "it was given a shell"
+    assert seen["stdin"] is mounts.subprocess.DEVNULL
+    assert seen["timeout"] == mounts.MOUNT_DEADLINE_SECONDS
+    assert attempt.ran and attempt.exit_status == 0
+
+
+def test_what_a_failed_mount_says_never_carries_the_password(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """mount.cifs --verbose echoes the options it was given, password and all."""
+    from xtalflow.settings import MountCommand
+
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: False)
+
+    class Finished:
+        returncode = 32
+        stdout = ""
+        stderr = (
+            "mount.cifs kernel mount options: ip=192.168.124.101,unc=\\\\h\\ECHO,"
+            "user=bl5c,pass=hunter2\nmount error(13): Permission denied"
+        )
+
+    monkeypatch.setattr(mounts.subprocess, "run", lambda *a, **k: Finished())
+
+    attempt = mounts.mount_share(MountCommand("echo650", ("mount",)), tmp_path)
+
+    assert "hunter2" not in attempt.detail
+    assert "Permission denied" in attempt.detail
+    assert attempt.exit_status == 32
+    # And the whole of it, wherever it is quoted from.
+    assert "hunter2" not in mounts.without_credentials(Finished.stderr)
+    assert "pass=***" in mounts.without_credentials(Finished.stderr)

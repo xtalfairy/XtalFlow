@@ -1475,7 +1475,7 @@ def _wait_for_share_reading(app, window, seconds: float = 5.0) -> None:
 def test_worksheets_go_to_the_instruments_that_are_up(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """One SHIFTER is off; the experiment still reaches the other."""
+    """One SHIFTER is off; asked once, the experiment reaches the other."""
     app = QApplication.instance() or QApplication([])
     (tmp_path / "echo650").mkdir()
     (tmp_path / "shifter1").mkdir()
@@ -1493,6 +1493,13 @@ def test_worksheets_go_to_the_instruments_that_are_up(
     monkeypatch.setattr(
         QMessageBox, "warning", lambda *args, **kwargs: asked.append(args[2])
     )
+    questioned = []
+
+    def question(*args, **kwargs):
+        questioned.append((args[1], args[2]))
+        return QMessageBox.Save
+
+    monkeypatch.setattr(QMessageBox, "question", question)
     assert window.experiments._finalize_plan(editor) is not None
     window.experiments.go_to_step(WorkflowStep.WORKSHEETS)
     step = editor.worksheets_step
@@ -1514,7 +1521,15 @@ def test_worksheets_go_to_the_instruments_that_are_up(
 
     window.experiment_page.primary_button.click()
 
-    # One save, no question: an instrument that is away is the ordinary state.
+    # Asked before anything was written, and named the instrument that is
+    # away rather than "an instrument": the answer depends on which one it
+    # is, because a harvest with one station is a different day's work.
+    assert len(questioned) == 1, questioned
+    title, text = questioned[0]
+    assert "SHIFTER 2" in title
+    assert str(tmp_path / "pending") in text, text
+    assert "carried across by hand" in text
+    # A question, not a warning: nothing has gone wrong.
     assert asked == []
     exports = store.audit.list_worksheet_exports(editor.last_revision.id)
     assert [event.status for event in exports] == ["succeeded"]
@@ -8854,3 +8869,141 @@ def test_the_image_path_line_does_not_walk_the_path(monkeypatch) -> None:
 
 def _never(reason: str):
     raise AssertionError(reason)
+
+
+def test_cancelling_the_instrument_away_question_saves_nothing_at_all(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Cancel leaves it as though the button had never been pressed.
+
+    Not "saves to the instruments that are up and skips the rest" - that is
+    what Save does. Cancel has to leave no worksheet anywhere, nothing in
+    the folder that waits, and no export recorded, or the user who cancels
+    because they would rather bring the station up first has a half-saved
+    experiment and no sign of it.
+    """
+    app = QApplication.instance() or QApplication([])
+    (tmp_path / "echo650").mkdir()
+    (tmp_path / "shifter1").mkdir()
+    settings = replace(
+        DEFAULT_SETTINGS,
+        worksheet_staging_directory=tmp_path / "staging",
+        instruments=standard_instruments(
+            tmp_path / "echo650", tmp_path / "shifter1", tmp_path / "missing-shifter2"
+        ),
+        create_missing_instrument_roots=False,
+        pending_worksheet_directory=tmp_path / "pending",
+    )
+    window, store, editor = _fragment_plan_window(tmp_path, settings)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
+    questioned = []
+
+    def question(*args, **kwargs):
+        questioned.append(args[2])
+        return QMessageBox.Cancel
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    assert window.experiments._finalize_plan(editor) is not None
+    window.experiments.go_to_step(WorkflowStep.WORKSHEETS)
+    _wait_for_share_reading(app, window)
+
+    window.experiment_page.primary_button.click()
+
+    assert len(questioned) == 1, "it did not ask, or asked more than once"
+    assert store.audit.list_worksheet_exports(editor.last_revision.id) == (), (
+        "a save was recorded for a save that did not happen"
+    )
+    for folder in (
+        tmp_path / "echo650", tmp_path / "shifter1", tmp_path / "pending",
+    ):
+        written = [path for path in folder.rglob("*") if path.is_file()]
+        assert written == [], f"{folder} was written to after Cancel: {written}"
+    assert not (tmp_path / "missing-shifter2").exists()
+    # And it can still be saved: cancelling is not a state the step is left in.
+    assert window.experiment_page.primary_button.isEnabled()
+    window.close()
+    app.processEvents()
+
+
+def test_clicking_a_lamp_that_is_red_mounts_that_share(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The one thing anybody wants to do about a red lamp, where the lamp is.
+
+    And only when the site has written the command down: XtalFlow composes
+    no mount command of its own. The server, the share, the account and its
+    password are facts about the site, and a command built here would be
+    guessing at all four.
+    """
+    from xtalflow.settings import MountCommand
+
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    share.mkdir()
+    settings = replace(
+        DEFAULT_SETTINGS,
+        rmserver_root=share,
+        mount_commands=(
+            MountCommand(mounts.IMAGE_SHARE, ("sudo", "-n", "xtalflow-mount", "rmserver")),
+        ),
+    )
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=settings,
+    )
+    asked = []
+
+    def mount(command, path, **kwargs):
+        asked.append((command.argv, path))
+        return mounts.MountAttempt(command.share, True, "mounted", 0.3, 0)
+
+    monkeypatch.setattr("xtalflow.viewer.mount_share", mount)
+
+    # Green: a reading, nothing to act on. It is read again and that is all.
+    window._share_states = (
+        mounts.ShareState(mounts.IMAGE_SHARE, "RMServer", share, True, "mounted"),
+    )
+    window._share_pressed(mounts.IMAGE_SHARE)
+    assert asked == [], "it mounted a share that was already mounted and answering"
+
+    # Red: mount it.
+    window._share_states = (
+        mounts.ShareState(
+            mounts.IMAGE_SHARE, "RMServer", share, False, "Host is down", exists=False
+        ),
+    )
+    window._share_pressed(mounts.IMAGE_SHARE)
+
+    assert asked == [(("sudo", "-n", "xtalflow-mount", "rmserver"), share)]
+    window.close()
+    app.processEvents()
+
+
+def test_a_red_lamp_with_no_command_configured_only_looks_again(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Every site that has not written its commands down, which is most."""
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    share.mkdir()
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("it ran a mount command the site never wrote down")
+
+    monkeypatch.setattr("xtalflow.viewer.mount_share", refuse)
+    window._share_states = (
+        mounts.ShareState(
+            mounts.IMAGE_SHARE, "RMServer", share, False, "Host is down", exists=False
+        ),
+    )
+
+    window._share_pressed(mounts.IMAGE_SHARE)
+
+    window.close()
+    app.processEvents()

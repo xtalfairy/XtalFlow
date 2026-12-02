@@ -3252,10 +3252,12 @@ class ExperimentCoordinator:
     ) -> None:
         """Save every worksheet of the finalized revision, or none of them.
 
-        An instrument that cannot be reached is the ordinary state here, not
-        an interruption: its worksheet waits in a folder of this account's own
-        and the others are delivered, in one go and without a question. What
-        is waiting, and where, is on the page afterwards.
+        An instrument that cannot be reached does not stop the save: its
+        worksheet waits in a folder of this account's own and the others are
+        delivered. It is asked about first, though, because a held worksheet
+        is one somebody has to carry across by hand - and Cancel there
+        leaves everything as the button had never been pressed. What is
+        waiting, and where, is on the page afterwards either way.
         """
         revision = editor.last_revision
         if revision is None or not self._revision_is_still_the_plan(editor):
@@ -3281,6 +3283,10 @@ class ExperimentCoordinator:
         # the review database belongs to this one. Asked there it raised,
         # was swallowed as "history unavailable", and the save went ahead
         # with no names to avoid - which is the bug this is here to stop.
+        if alternate_root is None and not self._agreed_to_save_with_instruments_away(
+            editor, plan, instruments
+        ):
+            return
         names_already_used = self._worksheet_names_already_used(editor.plan_id)
         if names_already_used is None:
             # Asked, not assumed. The only save this can spoil is one held
@@ -3343,6 +3349,79 @@ class ExperimentCoordinator:
             return
         self._refresh_worksheets_step(editor)
         self._refresh_experiment_status(editor)
+
+    def _instruments_away_for(
+        self,
+        editor: PlanEditorBase,
+        plan,
+        instruments: tuple[str, ...] | None,
+    ) -> tuple[str, ...]:
+        """The instruments this save would write to that cannot be reached.
+
+        This plan's instruments, not every instrument: a raw-crystal plan
+        makes no ECHO worksheet, and being asked about the ECHO PC being off
+        when nothing was going to it is a question with no answer.
+        """
+        unreachable = self._unreachable_instruments()
+        if not unreachable:
+            return ()
+        worksheets = worksheets_for(plan)
+        return tuple(
+            destination.instrument
+            for destination in self._instruments_for(editor.plan_type)
+            if destination.worksheet in worksheets
+            and destination.instrument in unreachable
+            and (instruments is None or destination.instrument in instruments)
+        )
+
+    def _agreed_to_save_with_instruments_away(
+        self,
+        editor: PlanEditorBase,
+        plan,
+        instruments: tuple[str, ...] | None,
+    ) -> bool:
+        """Ask before saving with an instrument away; Cancel changes nothing.
+
+        The save goes ahead for the instruments that are up and holds the
+        rest in a folder of this account's own, which is the right thing and
+        was done without asking. But a held worksheet is one somebody has to
+        carry across by hand, and the experiment then half exists on the
+        bench: worth knowing before it happens rather than reading on the
+        page afterwards.
+
+        Asked here, before anything is written: Cancel leaves the revision,
+        the source-plate record and the instrument folders exactly as the
+        button had never been pressed. The page already says which
+        instrument is away and where its worksheet would wait, so this adds
+        a decision, not the news.
+        """
+        away = self._instruments_away_for(editor, plan, instruments)
+        if not away:
+            return True
+        names = self._instrument_names(away)
+        is_one = len(away) == 1
+        # The folder the file actually goes in when there is one of them, the
+        # folder those folders are in when there are several. The step's own
+        # table names the per-instrument folder, and saying something else
+        # here would read as a second place to look.
+        held = pending_root(self.window.settings)
+        if is_one:
+            held = held / away[0]
+        answer = QMessageBox.question(
+            self.window,
+            f"{names} cannot be reached",
+            f"{names} cannot be reached, so "
+            f"{'its' if is_one else 'their'} worksheet"
+            f"{'' if is_one else 's'} cannot be delivered now.\n\n"
+            f"Saving writes the worksheets for the instruments that are up, "
+            f"and {'the other one waits' if is_one else 'the others wait'} in:\n"
+            f"{held}\n\n"
+            "A waiting worksheet has to be carried across by hand, or saved "
+            "again once the instrument is back. Save now?",
+            QMessageBox.Save | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        return answer == QMessageBox.Save
 
     def _unreachable_instruments(self) -> dict[str, str]:
         """Which instrument folders cannot be reached, and why.

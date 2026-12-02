@@ -56,3 +56,52 @@ id = "shifter2"
 worksheet = "shifter"
 directory = "/smbmount/shifter2"
 label = "SHIFTER 2"
+
+# ---------------------------------------------------------------------------
+# Mounting a share from the window
+#
+# Clicking a share's lamp in the panel on the left, when that lamp is red,
+# runs the command written here for it and then reads the share again. With
+# nothing written here the click only reads the share again, which is what
+# every site gets until somebody fills this in.
+#
+# XtalFlow composes no mount command of its own. The server, the share name,
+# the account and its password are facts about the site, and a command built
+# in the program would be guessing at every one of them.
+#
+# "share" is the id the lamps use: "rmserver" for the image share, and an
+# instrument's own id for the others. "command" is an array of arguments,
+# run without a shell, so nothing in it is split or expanded - a mountpoint
+# with a space in it stays one argument. A single string is refused.
+#
+# THE COMMAND MUST NOT CARRY THE PASSWORD. A process's arguments are readable
+# by every local user through /proc for as long as it runs, so
+#
+#     command = ["mount", "-t", "cifs", "//host/share", "/smbmount/echo650",
+#                "-o", "user=acct,pass=secret"]
+#
+# would hand the share's password to anyone logged in. XtalFlow refuses a
+# command written that way rather than running it. Put the credentials in a
+# root-only file and name something that reads them.
+#
+# Mounting a cifs share needs root, and the window does not run as root. At
+# BL-5C as it stands there is no way for it to succeed: mount.cifs is not
+# setuid, fstab has no entries with "user", and the operating accounts have
+# no sudoers rule for mount - so this section is left out there and the lamp
+# only re-checks. What would make it work is an administrator's decision, not
+# the program's: a root-owned wrapper that takes only the known share names
+# and reads the credentials from a root-only file, allowed by one narrow
+# sudoers rule. XtalFlow would then be configured with
+#
+#     [[mounts]]
+#     share = "echo650"
+#     command = ["sudo", "-n", "/usr/local/sbin/xtalflow-mount", "echo650"]
+#
+# "-n" matters: without a sudoers rule sudo then fails at once instead of
+# waiting for a password nobody can type into a window, and the lamp can say
+# that mounting is not permitted on this computer.
+#
+# A share that is already mounted is never mounted again, even when its lamp
+# is red. A share whose host is switched off stays mounted and answers
+# nothing, and mounting it again only stacks a second mount on the same
+# mountpoint - which has already happened on the beamline's own machine.

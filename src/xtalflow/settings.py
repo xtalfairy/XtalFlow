@@ -7,6 +7,7 @@ line arguments may override the defaults without changing source code.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -51,6 +52,48 @@ class InstrumentDestination:
         if not self.label:
             object.__setattr__(
                 self, "label", INSTRUMENT_LABELS.get(self.instrument, self.instrument)
+            )
+
+
+# An option that carries a secret, in any of the spellings mount.cifs takes.
+_SECRET_IN_ARGUMENT = re.compile(r"(?i)\b(pass|passwd|password|sec)=")
+
+
+@dataclass(frozen=True)
+class MountCommand:
+    """What this site runs to mount one share, read from its config file.
+
+    Never a command this program composes. A cifs mount needs the server,
+    the share name, the account and its password, and all four are facts
+    about the site, not about XtalFlow; a command built here would be
+    guessing at every one of them and would carry a credential in its
+    source. So the site writes the command it already runs by hand, and
+    this carries it.
+
+    ``argv``, not a command line: it is run without a shell, so nothing in
+    it is split, expanded or interpreted. A mountpoint with a space in it
+    stays one argument, and a share name cannot end a command and start
+    another.
+    """
+
+    share: str
+    argv: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.share.strip():
+            raise ValueError("a mount command needs the share it mounts")
+        object.__setattr__(self, "argv", tuple(str(part) for part in self.argv))
+        if not self.argv or not self.argv[0].strip():
+            raise ValueError(f"mount command for {self.share!r} is empty")
+        carried = _SECRET_IN_ARGUMENT.search(" ".join(self.argv))
+        if carried is not None:
+            raise ValueError(
+                f"the mount command for {self.share!r} carries a password in its "
+                f"arguments ({carried.group(1)}=). A process's arguments are "
+                "readable by every local user for as long as it runs, so this "
+                "one would hand the share's password to anyone logged in. Put "
+                "the credentials in a root-only file and name a command that "
+                "reads them, such as a wrapper allowed by one sudoers rule."
             )
 
 
@@ -129,11 +172,24 @@ class ApplicationSettings:
     mxlive_timeout_seconds: float = 10.0
     mxlive_config_path: Path | None = None
     examples_directory: Path | None = None
+    # What to run when someone asks for a share to be mounted, one command
+    # per share, from the site's config file. Empty leaves the lamps as a
+    # reading and nothing else, which is every site that has not written
+    # them down. See MountCommand.
+    mount_commands: tuple[MountCommand, ...] = ()
 
     def __post_init__(self) -> None:
         ids = [destination.instrument for destination in self.instruments]
         if len(ids) != len(set(ids)):
             raise ValueError("instrument ids must be unique")
+        shares = [command.share for command in self.mount_commands]
+        if len(shares) != len(set(shares)):
+            raise ValueError("a share can have only one mount command")
+
+    def mount_command(self, share: str) -> MountCommand | None:
+        return next(
+            (item for item in self.mount_commands if item.share == share), None
+        )
 
     def instrument(self, instrument_id: str) -> InstrumentDestination | None:
         return next(

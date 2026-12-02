@@ -329,3 +329,84 @@ def test_the_example_site_file_names_the_instruments_the_preset_holds() -> None:
     ]
     assert len(stations) == 3
     assert all("shifter" in item.instrument for item in stations)
+
+
+def test_the_site_file_says_how_to_mount_each_share(tmp_path: Path) -> None:
+    from xtalflow.infrastructure.instrument_config import load_mount_commands
+
+    config = tmp_path / "xtalflow.toml"
+    config.write_text(
+        '[[mounts]]\n'
+        'share = "rmserver"\n'
+        'command = ["sudo", "-n", "/usr/local/sbin/xtalflow-mount", "rmserver"]\n'
+        '\n[[mounts]]\n'
+        'share = "echo650"\n'
+        'command = ["sudo", "-n", "/usr/local/sbin/xtalflow-mount", "echo650"]\n',
+        encoding="utf-8",
+    )
+
+    commands = load_mount_commands(config)
+
+    assert [item.share for item in commands] == ["rmserver", "echo650"]
+    assert commands[0].argv == (
+        "sudo", "-n", "/usr/local/sbin/xtalflow-mount", "rmserver"
+    )
+
+
+def test_a_site_with_no_mount_section_gets_no_mount_commands(tmp_path: Path) -> None:
+    """Nothing is invented for a site that has not written its commands down."""
+    from xtalflow.infrastructure.instrument_config import load_mount_commands
+
+    config = tmp_path / "xtalflow.toml"
+    config.write_text("[[instruments]]\nid = \"echo650\"\n", encoding="utf-8")
+
+    assert load_mount_commands(config) == ()
+    assert load_mount_commands(None) == ()
+    assert load_mount_commands(tmp_path / "absent.toml") == ()
+
+
+def test_a_mount_command_written_as_one_string_is_refused(tmp_path: Path) -> None:
+    """Splitting a command line here is where a mountpoint loses its space."""
+    from xtalflow.infrastructure.instrument_config import (
+        InstrumentConfigurationError,
+        load_mount_commands,
+    )
+
+    config = tmp_path / "xtalflow.toml"
+    config.write_text(
+        '[[mounts]]\nshare = "rmserver"\ncommand = "mount /smbmount/rmserver"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InstrumentConfigurationError, match="array of arguments"):
+        load_mount_commands(config)
+
+
+def test_a_mount_command_carrying_a_password_is_refused() -> None:
+    """A process's arguments are readable by every local user while it runs.
+
+    The beamline's own by-hand script is ``mount -t cifs ... -o user=,pass=``,
+    and copying it into the site file would publish the share's password to
+    anyone logged in, for as long as the mount takes. Refused where it is
+    written down, not where it is run, so nobody finds out from a mount that
+    worked.
+    """
+    from xtalflow.settings import MountCommand
+
+    with pytest.raises(ValueError, match="readable by every local user"):
+        MountCommand(
+            "echo650",
+            ("mount", "-t", "cifs", "//h/ECHO", "/smbmount/echo650",
+             "-o", "user=bl5c,pass=secret,file_mode=0777"),
+        )
+    # The same share, mounted by something that reads the password itself.
+    allowed = MountCommand("echo650", ("sudo", "-n", "xtalflow-mount", "echo650"))
+    assert allowed.argv[-1] == "echo650"
+
+
+def test_a_share_can_have_only_one_mount_command() -> None:
+    from xtalflow.settings import MountCommand
+
+    one = MountCommand("echo650", ("true",))
+    with pytest.raises(ValueError, match="only one mount command"):
+        replace(DEFAULT_SETTINGS, mount_commands=(one, one))

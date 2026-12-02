@@ -287,3 +287,121 @@ class _MountTable:
                 self._text = _system_mount_table()
                 self._read = True
             return self._text
+
+
+MOUNT_DEADLINE_SECONDS = 25.0
+# An option that carries a secret, in any of the spellings mount.cifs takes.
+# Scrubbed from everything shown or written down: a mount command's own
+# arguments are the likeliest place a password appears, and a failing mount
+# is the likeliest moment somebody copies the message into a ticket.
+_SECRET_OPTION = re.compile(
+    r"(?i)\b(pass|passwd|password|sec|credentials)=([^,\s]*)"
+)
+
+
+def without_credentials(text: str) -> str:
+    """``text`` with any password-bearing option blanked out."""
+    return _SECRET_OPTION.sub(r"\1=***", text)
+
+
+@dataclass(frozen=True)
+class MountAttempt:
+    """What the site's mount command did. Not what is now mounted.
+
+    Those are two questions and the second is not this one's to answer: a
+    command can exit 0 having mounted something other than the share, and
+    an unmounted mountpoint is an ordinary writable folder either way. The
+    share is read again afterwards, by the same reading the lamps use, and
+    that reading has the last word.
+    """
+
+    share: str
+    ran: bool
+    detail: str
+    seconds: float
+    exit_status: int | None = None
+
+
+def mount_share(
+    command,
+    path: Path,
+    deadline_seconds: float = MOUNT_DEADLINE_SECONDS,
+) -> MountAttempt:
+    """Run one share's mount command. Slow; belongs off the GUI thread.
+
+    Without a shell, so nothing in the command is split or expanded, and
+    with no input: a command that stops to ask for a password - ``sudo``
+    without NOPASSWD, most likely - then fails at once instead of holding a
+    worker thread for as long as the window is open. A GUI has nothing to
+    answer such a prompt with, and a site whose command needs one has to fix
+    that in sudoers or in fstab, which the message says.
+
+    A mountpoint that already carries a network mount is left alone. A
+    share can be mounted and still not answer - the host is off, and every
+    read of it ends in EHOSTDOWN after the soft timeout - and that share's
+    lamp is red for a reason that mounting cannot fix. Mounting it again
+    succeeds and stacks a second mount on the same mountpoint, where the
+    only thing that changes is that somebody now has to take two down
+    instead of none. It has already happened on the beamline's own machine:
+    the by-hand script was re-run without an umount, and the image share
+    stands mounted twice.
+    """
+    started = time.monotonic()
+    try:
+        if is_network_mount(path):
+            return MountAttempt(
+                command.share,
+                False,
+                "the share is already mounted and is not answering, so "
+                "mounting it again would only stack a second mount on it. "
+                "It has to be taken down first.",
+                time.monotonic() - started,
+            )
+    except OSError as error:
+        return MountAttempt(
+            command.share, False,
+            f"what is mounted could not be read: {error}",
+            time.monotonic() - started,
+        )
+    try:
+        finished = subprocess.run(
+            list(command.argv),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=deadline_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return MountAttempt(
+            command.share,
+            False,
+            f"the mount command did not finish within {deadline_seconds:.0f} s",
+            time.monotonic() - started,
+        )
+    except OSError as error:
+        return MountAttempt(
+            command.share,
+            False,
+            without_credentials(f"the mount command could not be run: {error}"),
+            time.monotonic() - started,
+        )
+    seconds = time.monotonic() - started
+    if finished.returncode == 0:
+        return MountAttempt(command.share, True, "mounted", seconds, 0)
+    said = _last_line(finished.stderr) or _last_line(finished.stdout)
+    detail = f"the mount command failed ({finished.returncode})"
+    if said:
+        detail += f": {said}"
+    return MountAttempt(
+        command.share, False, without_credentials(detail), seconds,
+        finished.returncode,
+    )
+
+
+def _last_line(output: str | None, limit: int = 200) -> str:
+    """The last thing the command said, which is what went wrong."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return lines[-1][:limit]

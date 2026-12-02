@@ -50,7 +50,6 @@ from xtalflow.application.planning_service import (
     PlanComparison,
     compare_plans,
     compound_ids_in_snapshot,
-    plans_match,
 )
 from xtalflow.domain.experiment_naming import protein_name_for_record
 from xtalflow.domain.soaking import (
@@ -449,6 +448,22 @@ class PlanEditorBase(QWidget):
         reach for.
         """
         revision = self.last_revision
+        # One snapshot, one comparison, both answers out of it. A snapshot is
+        # the whole plan written out as canonical JSON - six hundred
+        # assignments on the operating project - and a comparison takes both
+        # sides apart again to set the division of each dose aside. Asked
+        # twice here, and this method is asked more than once while an
+        # experiment is opened: traced on the instrument, the pair was about
+        # 450 ms of a 1.5 s freeze during a resume, and ran again a second
+        # later when the draft was written down.
+        #
+        # Nothing is asked at all without a revision to compare against,
+        # which is what the two guards used to say.
+        comparison = (
+            compare_plans(self.plan_snapshot(), self.last_revision_snapshot)
+            if revision is not None
+            else None
+        )
         # Named, not positional: a field added to ExperimentFacts in the
         # middle would otherwise shift every value after it, quietly.
         return ExperimentFacts(
@@ -465,15 +480,10 @@ class PlanEditorBase(QWidget):
             # rules: a fragment library read from a renamed folder is the
             # same plan, and the == here called it a change, so the step said
             # the plan had moved on while the header above it said finalized.
-            revision_matches_current=(
-                revision is not None
-                and plans_match(self.plan_snapshot(), self.last_revision_snapshot)
-            ),
+            # plans_match is that same comparison asking for SAME.
+            revision_matches_current=comparison is PlanComparison.SAME,
             revision_divides_differently=(
-                revision is not None
-                and compare_plans(
-                    self.plan_snapshot(), self.last_revision_snapshot
-                ) is PlanComparison.DIVISION_ONLY
+                comparison is PlanComparison.DIVISION_ONLY
             ),
             worksheets_saved_for_revision=worksheets_saved,
             local_save_failed=self.save_failed,

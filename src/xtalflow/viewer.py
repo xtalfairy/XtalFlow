@@ -779,6 +779,13 @@ class ViewerWindow(QMainWindow):
         )
         self.remove_targets_button.setEnabled(False)
         self.accept_valid_auto_wells_button = QPushButton("Confirm detected boundaries")
+        self.accept_valid_auto_wells_button.setToolTip(
+            "Confirm every detected well boundary that scored at or above the "
+            "minimum score, and is waiting on nothing else"
+        )
+        # Nothing has been counted yet. Enabled, it was a button offering to
+        # confirm an unsaid number of wells, which did nothing when pressed.
+        self.accept_valid_auto_wells_button.setEnabled(False)
         target_summary_layout = QVBoxLayout()
         target_summary_layout.setContentsMargins(0, 0, 0, 0)
         target_summary_layout.addLayout(target_summary_controls)
@@ -1986,7 +1993,9 @@ class ViewerWindow(QMainWindow):
         try:
             acceptable_count = (
                 self.project_controller
-                .valid_unconfirmed_automatic_calibration_count()
+                .valid_unconfirmed_automatic_calibration_count(
+                    self._auto_confirm_minimum_confidence()
+                )
             )
         except IMAGE_SOURCE_ERRORS:
             acceptable_count = 0
@@ -2094,27 +2103,44 @@ class ViewerWindow(QMainWindow):
         )
         self.remove_targets_button.setEnabled(count > 0)
 
+    def _auto_confirm_minimum_confidence(self) -> float:
+        """The lowest score the user will have confirmed without looking.
+
+        One number for the whole panel. The checkbox beside this button has
+        always kept to it; the button gathered from a score of zero, so it
+        confirmed detections the user had said were too poor to take on
+        trust, and counted them on its face while it was at it.
+        """
+        return self.auto_confirm_confidence_input.value() / 100
+
     def _accept_valid_auto_wells(self) -> None:
         try:
-            count = (
+            candidates = (
                 self.project_controller
-                .valid_unconfirmed_automatic_calibration_count()
+                .valid_unconfirmed_automatic_calibrations(
+                    self._auto_confirm_minimum_confidence()
+                )
             )
         except IMAGE_SOURCE_ERRORS as error:
             QMessageBox.warning(self, "Cannot confirm wells", str(error))
             return
-        if not count:
+        if not candidates:
             return
         if QMessageBox.question(
             self,
             "Confirm automatic well calibration",
-            bulk_confirm_question(count),
+            bulk_confirm_question(len(candidates)),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         ) != QMessageBox.Yes:
             return
         try:
-            confirmed = self.project_controller.confirm_valid_automatic_calibrations()
+            # These wells, because this is the number that was agreed to.
+            # Detection goes on finishing wells on a worker thread while the
+            # question is on screen.
+            confirmed = self.project_controller.confirm_automatic_calibrations(
+                candidates
+            )
             self._show_active_review()
         except IMAGE_SOURCE_ERRORS as error:
             QMessageBox.warning(self, "Cannot confirm wells", str(error))
@@ -3669,6 +3695,10 @@ class ViewerWindow(QMainWindow):
         )
         if self.auto_confirm_plate_checkbox.isChecked():
             self._toggle_auto_confirm_for_active_plate(True)
+        else:
+            # The button next to it counts from this number, so the count on
+            # its face has just gone stale.
+            self._refresh_target_summary()
 
     def _auto_detect_calibration(self) -> None:
         current = self.current_calibration

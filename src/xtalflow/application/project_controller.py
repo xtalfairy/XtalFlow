@@ -664,10 +664,47 @@ class ProjectController:
             min_confidence, image_set_id
         ))
 
+    def valid_unconfirmed_automatic_calibrations(
+        self, min_confidence: float = 0, image_set_id: str | None = None
+    ) -> tuple[tuple[str, ImageCalibration], ...]:
+        """The automatic wells waiting on nothing but confirmation.
+
+        Handed out and not only counted, because whoever asks the user about
+        a number has to confirm the wells that number was taken from.
+        Detection runs on a worker thread while the question is on screen,
+        and gathering a second time after the answer finds wells the user was
+        never shown a number for and never agreed to.
+        """
+        return self._valid_unconfirmed_automatic_calibrations(
+            min_confidence, image_set_id
+        )
+
+    def confirm_automatic_calibrations(
+        self, candidates: tuple[tuple[str, ImageCalibration], ...]
+    ) -> int:
+        """Confirm these wells and no others."""
+        if not candidates:
+            return 0
+        if self.workspace_store is None:
+            raise ReviewPersistenceError(
+                "bulk calibration confirmation requires a persistent project database"
+            )
+        for candidate_image_set_id, calibration in candidates:
+            confirmed = replace(
+                calibration, confirmed=True, updated_at=datetime.now(timezone.utc)
+            )
+            self.workspace_store.scoped_to(
+                candidate_image_set_id, self.experiment_id
+            ).save_calibration(confirmed)
+        return len(candidates)
+
     def confirm_valid_automatic_calibrations(
         self, min_confidence: float = 0, image_set_id: str | None = None
     ) -> int:
-        """Confirm automatic wells that are waiting on nothing but confirmation.
+        """Gather automatic wells waiting only on confirmation, and confirm them.
+
+        For the caller that asks the user nothing. Anything that puts a count
+        on screen first gathers once with the method above and confirms that.
 
         A position outside its boundary does not keep a well out of this: the
         detected outline is often smaller than the well, the issue is a
@@ -675,23 +712,11 @@ class ProjectController:
         say "Confirm detected boundaries (0)" while the list beside it showed
         wells waiting to be confirmed.
         """
-        candidates = self._valid_unconfirmed_automatic_calibrations(
-            min_confidence, image_set_id
+        return self.confirm_automatic_calibrations(
+            self._valid_unconfirmed_automatic_calibrations(
+                min_confidence, image_set_id
+            )
         )
-        if not candidates:
-            return 0
-        if self.workspace_store is None:
-            raise ReviewPersistenceError(
-                "bulk calibration confirmation requires a persistent project database"
-            )
-        for image_set_id, calibration in candidates:
-            confirmed = replace(
-                calibration, confirmed=True, updated_at=datetime.now(timezone.utc)
-            )
-            self.workspace_store.scoped_to(
-                image_set_id, self.experiment_id
-            ).save_calibration(confirmed)
-        return len(candidates)
 
     def _valid_unconfirmed_automatic_calibrations(
         self, min_confidence: float = 0, only_image_set_id: str | None = None,

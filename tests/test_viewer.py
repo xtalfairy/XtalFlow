@@ -66,6 +66,7 @@ from xtalflow.application.experiment_workflow import (
 )
 from xtalflow.domain.mxlive import MxLiveLabwork, MxLiveReadError
 from xtalflow.ui import icons, theme
+from xtalflow.ui import plan_editors as plan_editors_module
 from xtalflow.ui.plan_editors import FragmentScreeningEditor
 from xtalflow.ui.load_plates_dialog import LoadPlatesDialog
 from xtalflow.viewer import (
@@ -1947,6 +1948,12 @@ def test_valid_automatic_wells_can_be_confirmed_in_bulk(
     window._auto_detect_calibration()
     window._handle_image_click(600, 500, Qt.LeftButton)
     window._handle_image_click(610, 510, Qt.LeftButton)
+
+    # Every boundary was left to the person by putting the minimum score out
+    # of reach, and confirming in bulk keeps to that same number now. So say
+    # what is good enough before asking for a plateful: A01a of 2070 scores
+    # 0.89, and the shipped default is 80.
+    window.auto_confirm_confidence_input.setValue(80)
 
     assert (
         window.project_controller.valid_unconfirmed_automatic_calibration_count()
@@ -4475,6 +4482,12 @@ def test_a_position_outside_its_well_does_not_keep_it_out_of_bulk_confirming(
     # A corner of the picture: inside the image, outside the well.
     assert not calibration.contains(5, 5)
     window._handle_image_click(5, 5, Qt.LeftButton)
+
+    # Every boundary was left to the person by putting the minimum score out
+    # of reach, and confirming in bulk keeps to that same number now. So say
+    # what is good enough before asking for a plateful: A01a of 2070 scores
+    # 0.89, and the shipped default is 80.
+    window.auto_confirm_confidence_input.setValue(80)
 
     assert window.project_controller.valid_unconfirmed_automatic_calibration_count() == 1
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes)
@@ -9637,3 +9650,223 @@ def _share_with_two_wells(root: Path, plate_code: str = "1070") -> Path:
         image.fill(0xFF808080)
         assert image.save(str(profile / "d1_r1_ef.jpg"), "JPEG")
     return root
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(
+    not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available"
+)
+def test_bulk_confirming_keeps_to_the_minimum_score_the_user_set(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """One number for the whole panel, not one for the checkbox alone.
+
+    The checkbox has always kept to the minimum score. The button beside it
+    gathered from a score of zero, so a plate full of poor detections was
+    offered on its face as a count and confirmed in one press - the wells
+    the user had set a number precisely to keep off trust.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        auto_advance_target_count=10,
+    )
+    _leave_every_boundary_to_the_person(window)
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    window.auto_confirm_plate_checkbox.setChecked(False)
+    window._auto_detect_calibration()
+    window._handle_image_click(600, 500, Qt.LeftButton)
+    window._handle_image_click(610, 510, Qt.LeftButton)
+    detected = window.current_calibration.confidence
+    assert 0.8 <= detected < 1.0, f"the fixture well scores {detected}"
+
+    # The count is drawn on the button by the dock's own refresh, which does
+    # nothing while the dock is hidden.
+    window.show()
+    app.processEvents()
+    window.target_summary_button.click()
+    app.processEvents()
+    assert window.target_summary_dock.isVisible()
+
+    # Nothing is good enough, so there is nothing to offer and nothing a
+    # press can confirm.
+    window.auto_confirm_confidence_input.setValue(100)
+    window._refresh_target_summary()
+    assert "(0)" in window.accept_valid_auto_wells_button.text()
+    assert not window.accept_valid_auto_wells_button.isEnabled()
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes
+    )
+    window._accept_valid_auto_wells()
+    assert not window.current_calibration.confirmed, (
+        "a detection below the user's minimum score was confirmed in bulk"
+    )
+
+    # Said to be good enough, and now it is both offered and confirmed.
+    window.auto_confirm_confidence_input.setValue(80)
+    assert "(1)" in window.accept_valid_auto_wells_button.text(), (
+        "changing the number left the count on the button behind"
+    )
+    assert window.accept_valid_auto_wells_button.isEnabled()
+    window._accept_valid_auto_wells()
+    assert window.current_calibration.confirmed
+    window.close()
+    app.processEvents()
+
+
+def test_the_bulk_confirm_button_offers_nothing_before_anything_is_counted(
+    tmp_path: Path,
+) -> None:
+    """Enabled, it was a button offering an unsaid number and doing nothing."""
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    share.mkdir()
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    assert not window.accept_valid_auto_wells_button.isEnabled()
+    window.close()
+    app.processEvents()
+
+
+@pytest.mark.requires_rmserver_fixture
+@pytest.mark.skipif(
+    not FIXTURE_ROOT.is_dir(), reason="local RMServer fixture is not available"
+)
+def test_the_wells_confirmed_in_bulk_are_the_ones_the_number_was_taken_from(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Detection finishes wells on a worker while the question is on screen.
+
+    Counted once for the question and gathered again for the answer, the
+    second gathering holds wells the user was never shown a number for. They
+    were confirmed on a Yes that was given about a different, smaller set -
+    and a confirmed boundary is what the plan and the worksheets are built
+    from, so it is not a cosmetic difference.
+    """
+    app = QApplication.instance() or QApplication([])
+    window = ViewerWindow(
+        RockMakerImageRepository(FIXTURE_ROOT),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        auto_advance_target_count=10,
+    )
+    _leave_every_boundary_to_the_person(window)
+    window.load_plate("2070", SWISSCI_MRC_2_WELL)
+    window.auto_confirm_plate_checkbox.setChecked(False)
+
+    # A well is in the list at all once it holds positions, so one well with
+    # positions on a detected boundary is one candidate.
+    window._auto_detect_calibration()
+    first_key = window.controller.current_image.image_key
+    window._handle_image_click(600, 500, Qt.LeftButton)
+    window._handle_image_click(610, 510, Qt.LeftButton)
+
+    window.auto_confirm_confidence_input.setValue(80)
+    assert (
+        window.project_controller.valid_unconfirmed_automatic_calibration_count(0.8)
+        == 1
+    )
+
+    second_key: list = []
+
+    def answer_yes_once_another_well_has_arrived(*args, **kwargs):
+        window.show_next()
+        window._auto_detect_calibration()
+        second_key.append(window.controller.current_image.image_key)
+        window._handle_image_click(600, 500, Qt.LeftButton)
+        window._handle_image_click(610, 510, Qt.LeftButton)
+        assert (
+            window.project_controller
+            .valid_unconfirmed_automatic_calibration_count(0.8) == 2
+        ), "no second candidate arrived, so nothing is being tested"
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(
+        QMessageBox, "question", answer_yes_once_another_well_has_arrived
+    )
+    window._accept_valid_auto_wells()
+
+    assert "Confirmed 1 " in window.status_message_label.message()
+    confirmed = {
+        summary.image.image_key
+        for summary in window.project_controller.project_target_summaries()
+        if summary.calibration is not None and summary.calibration.confirmed
+    }
+    assert first_key in confirmed
+    assert second_key and second_key[0] not in confirmed, (
+        "a well that appeared after the question was confirmed by its answer"
+    )
+    window.close()
+    app.processEvents()
+
+
+def test_a_plan_is_written_out_once_to_be_asked_two_things_about(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A snapshot is the whole plan as canonical JSON; a compare unpacks two.
+
+    Both answers the workflow wants - is this still the finalized plan, and
+    does it differ only in how each dose is divided - come out of one
+    comparison. Asked separately, the plan was written out twice and taken
+    apart twice for one call, and this call happens more than once while an
+    experiment is opened. Traced on the instrument during a resume of
+    eighteen plates, the pair was about 450 ms of a 1.5 s freeze, and ran
+    again a second later when the draft was written down.
+    """
+    app = QApplication.instance() or QApplication([])
+    folder = tmp_path / "libs"
+    folder.mkdir()
+    _fragment_library_file(folder / "set.csv")
+    crystals = tuple(
+        SelectedCrystal(
+            f"image-{index}", "1070", f"A{index + 1:02d}a",
+            (CrystalTarget(f"t{index}", Decimal(0), Decimal(0),
+                           datetime.now(timezone.utc)),),
+            SWISSCI_MIDI_3_LENS.id,
+        )
+        for index in range(3)
+    )
+    window = ViewerWindow(
+        RockMakerImageRepository(tmp_path),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(DEFAULT_SETTINGS, fragment_library_directory=folder),
+    )
+    editor = _start(window, PlanType.FRAGMENT_SCREENING, crystals, "FragOnce")
+    editor.protein_input.setText("BRD4")
+    editor.library_input.setCurrentIndex(1)
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes
+    )
+    revision = window.experiments._finalize_and_continue(editor)
+    assert revision is not None, "nothing to compare against"
+
+    written_out = []
+    compared = []
+    snapshot_of = type(editor).plan_snapshot
+    compare = plan_editors_module.compare_plans
+
+    def count_snapshot(self):
+        written_out.append(1)
+        return snapshot_of(self)
+
+    def count_compare(one, other):
+        compared.append(1)
+        return compare(one, other)
+
+    monkeypatch.setattr(type(editor), "plan_snapshot", count_snapshot)
+    monkeypatch.setattr(plan_editors_module, "compare_plans", count_compare)
+
+    facts = editor.facts(False, False)
+
+    assert facts.revision_matches_current, "the plan it was finalized from changed"
+    assert len(written_out) == 1, (
+        f"the plan was written out {len(written_out)} times for one question"
+    )
+    assert len(compared) == 1, (
+        f"the plans were compared {len(compared)} times for one question"
+    )
+    window.close()
+    app.processEvents()

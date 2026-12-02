@@ -9630,7 +9630,16 @@ def test_a_walk_onto_a_share_that_went_shows_no_other_wells_picture(
     assert window.image_canvas._targets == (), (
         "the previous well's positions are still drawn"
     )
-    assert "not answering" in window.status_message_label.message()
+    # The reason, which is what fits; the path is in the tooltip.
+    said = window.status_message_label.message()
+    assert said == "The share is not answering", said
+    assert "…" not in window.status_message_label.text(), (
+        f"the whole reason does not fit: {window.status_message_label.text()!r}"
+    )
+    assert str(share) in window.status_message_label.toolTip()
+    # No well is on screen, so nothing may name one.
+    assert window._current_well_address == ""
+    assert window.well_input.text() == ""
     # Every step after it, in silence as far as the exception hook is
     # concerned - the walk is what this is for.
     for _ in range(3):

@@ -541,10 +541,18 @@ class StatusMessageLabel(QLabel):
         """
         return self._full_text
 
-    def show_message(self, message: str, timeout_ms: int = 0) -> None:
+    def show_message(
+        self, message: str, timeout_ms: int = 0, detail: str = ""
+    ) -> None:
+        """Say this, and hold ``detail`` in the tooltip where there is room.
+
+        There are 280 pixels here and no more, so anything longer is elided
+        and read only in the tooltip. A caller with a long and a short form
+        of the same thing gives both rather than choosing the long one.
+        """
         self._clear_timer.stop()
         self._full_text = message
-        self.setToolTip(message)
+        self.setToolTip(detail or message)
         self._refresh_text()
         if message and timeout_ms > 0:
             self._clear_timer.start(timeout_ms)

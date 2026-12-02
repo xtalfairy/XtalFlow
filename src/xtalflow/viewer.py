@@ -2335,7 +2335,7 @@ class ViewerWindow(QMainWindow):
             # meets this at every step, and eight boxes say nothing the
             # first one did not. Unsaid, it went to the excepthook, which
             # writes to a log nobody is looking at.
-            self.status_message_label.show_message(str(error))
+            self._say_images_are_unavailable(error)
         self._set_save_status("saved")
         self.image_set_model.refresh_counts()
         return True
@@ -2355,7 +2355,7 @@ class ViewerWindow(QMainWindow):
         try:
             self._show_active_review()
         except IMAGE_SOURCE_ERRORS as error:
-            self.status_message_label.show_message(str(error))
+            self._say_images_are_unavailable(error)
             return True
         self.status_message_label.show_message("Moved to another plate", 2000)
         return True
@@ -3510,6 +3510,24 @@ class ViewerWindow(QMainWindow):
         root = getattr(self.repository, "root", None)
         return Path(root) if root is not None else None
 
+    def _say_images_are_unavailable(self, error: Exception) -> None:
+        """Put the reason on the status line and the path in the tooltip.
+
+        str() on this error leads with the share - "plate images on
+        /smbmount/rmserver/RockMakerStorage/WellImages cannot be read:" -
+        and the reason is the tail. The line is 280 pixels wide: measured
+        there at 12 pt, the whole sentence wants 912 and was drawn as "plate
+        images on /smbmount/rm…", which says nothing at all. The reason
+        alone wants 217 and fits.
+
+        The path is worth reading when a mountpoint is wrong, so it keeps
+        the tooltip.
+        """
+        reason = getattr(error, "reason", "") or str(error)
+        self.status_message_label.show_message(
+            reason[:1].upper() + reason[1:], detail=str(error)
+        )
+
     def _nothing_to_show(self, error: Exception) -> Exception:
         """Empty the canvas, because the well it was drawn for has moved on.
 
@@ -3522,6 +3540,15 @@ class ViewerWindow(QMainWindow):
         """
         self.image_canvas.clear_image()
         self._manual_calibration_points = None
+        # No well is on screen, so the window does not know which well is.
+        # Left as it was, the Well field and every message built from it
+        # named the last well successfully shown - on the plate open before
+        # the share went, while the controller had moved on three wells and
+        # a plate. Nothing records it, so nothing was written down wrong;
+        # pressing Escape in the field put that address back, and it is not
+        # a well of the plate now open.
+        self._current_well_address = ""
+        self.well_input.setText("")
         return error
 
     def _is_on_the_image_share(self, path: Path) -> bool:

@@ -70,6 +70,7 @@ from xtalflow.ui.plan_editors import FragmentScreeningEditor
 from xtalflow.ui.load_plates_dialog import LoadPlatesDialog
 from xtalflow.viewer import (
     CRYSTAL_ORDER_LABEL,
+    IMAGE_READ_IS_THE_SHARE_SECONDS,
     WALK_AT_FULL_SPEED_SECONDS,
     WALK_IS_RACING_SECONDS,
     ViewerWindow,
@@ -9489,6 +9490,91 @@ def test_an_editor_taking_its_selected_wells_does_not_read_the_share_here(
     assert on_the_window == [], (
         f"{len(on_the_window)} of {len(read_by)} folder reads were on the "
         "thread that draws"
+    )
+    window.close()
+    app.processEvents()
+
+
+def test_a_share_that_drops_is_paid_for_once_by_the_image_too(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Opening the next well is the one read Qt makes for itself.
+
+    The plate's listing is in the cache from before the drop, so nothing
+    asks the repository and nothing is refused by it; the first read of the
+    share is Qt opening the image. Measured on the beamline, that was ten
+    seconds on the drawing thread at every click and every step of the
+    walk, and the dialog said "invalid image", naming the file.
+    """
+    app = QApplication.instance() or QApplication([])
+    share = _share_with_one_plate(tmp_path / "share")
+    image = next(
+        (share / "70" / "plateID_1070" / "batchID_5947" / "wellNum_1"
+         / "profileID_1").iterdir()
+    )
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    _wait_for_share_reading(app, window)
+    window.load_plate("1070", SWISSCI_MIDI_3_LENS)
+    assert not window.image_canvas.pixmap().isNull(), "nothing was shown to begin with"
+
+    # The share goes. Qt's own read of the file is what finds out, and it
+    # takes the mount's timeout to do it.
+    reads = []
+
+    def slow_and_empty(path):
+        reads.append(path)
+        time.sleep(IMAGE_READ_IS_THE_SHARE_SECONDS + 0.2)
+        return QPixmap()
+
+    monkeypatch.setattr("xtalflow.viewer.QPixmap", slow_and_empty)
+
+    with pytest.raises(ImageSourceUnavailable) as raised:
+        window._show_current_image()
+
+    assert len(reads) == 1
+    assert "the share did not answer" in raised.value.reason
+    assert image.name in raised.value.reason
+    assert not window.image_share_is_answering()
+
+    # Every click after it is refused without the file being touched.
+    for _ in range(3):
+        with pytest.raises(ImageSourceUnavailable):
+            window._show_current_image()
+    assert len(reads) == 1, (
+        f"it read the dead share {len(reads) - 1} more times"
+    )
+    window.close()
+    app.processEvents()
+
+
+def test_a_file_that_is_simply_not_an_image_is_not_blamed_on_the_share(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A decoder gives up as soon as it has read the header, so it is quick.
+
+    Told apart by the clock and nothing else, so the quick one has to keep
+    saying what it always said: this file is not an image.
+    """
+    app = QApplication.instance() or QApplication([])
+    share = _share_with_one_plate(tmp_path / "share")
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    _wait_for_share_reading(app, window)
+    window.load_plate("1070", SWISSCI_MIDI_3_LENS)
+    monkeypatch.setattr("xtalflow.viewer.QPixmap", lambda path: QPixmap())
+
+    with pytest.raises(ValueError, match="invalid image"):
+        window._show_current_image()
+
+    assert window.image_share_is_answering(), (
+        "a damaged file was taken for the share being away"
     )
     window.close()
     app.processEvents()

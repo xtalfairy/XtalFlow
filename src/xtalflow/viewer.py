@@ -185,6 +185,11 @@ SHARE_CHECK_MILLISECONDS = 60_000
 # the plate is then opened from what is already known instead of waiting on
 # the share for ten seconds a read.
 STARTUP_SHARE_LOOK_SECONDS = 2.0
+# A read of an image that failed and took at least this long failed because
+# of the share, not because of the file. A file that is not an image fails as
+# soon as the decoder has read its header; a file on a share that has gone
+# fails when the mount gives up, which on a soft cifs mount is ten seconds.
+IMAGE_READ_IS_THE_SHARE_SECONDS = 1.0
 # How long after the walk has detected a well for itself the worker stays
 # out of the way. The two go through the same images in the same order and
 # at the same speed, so a worker running alongside a walk that is detecting
@@ -2306,9 +2311,22 @@ class ViewerWindow(QMainWindow):
         self._plate_map_marked_well = self.controller.current_image.well_number
         image = self.controller.current_image
         self.image_path_status.set_image_path(image.path)
+        # Qt opens the file itself, so this is the one read of the share that
+        # does not go through the repository and is not refused by it. Asked
+        # here instead, or a share that has gone costs ten seconds a click
+        # and ten seconds a step of the walk, over and over.
+        if self._is_on_the_image_share(image.path) and (
+            not self.image_share_is_answering()
+        ):
+            raise ImageSourceUnavailable(
+                self._image_root() or image.path, "the share is not answering"
+            )
+        started = time.monotonic()
         pixmap = QPixmap(str(image.path))
         if pixmap.isNull():
-            raise ValueError(f"invalid image: {image.path}")
+            raise self._why_the_image_would_not_read(
+                image.path, time.monotonic() - started
+            )
         targets = self.controller.current_targets
         self.image_canvas.set_image(pixmap, targets)
         self._manual_calibration_points = None
@@ -3429,6 +3447,39 @@ class ViewerWindow(QMainWindow):
         """
         root = getattr(self.repository, "root", None)
         return Path(root) if root is not None else None
+
+    def _is_on_the_image_share(self, path: Path) -> bool:
+        """Whether this file is one the image share answers for."""
+        root = self._image_root()
+        return root is not None and (path == root or root in path.parents)
+
+    def _why_the_image_would_not_read(self, path: Path, seconds: float) -> Exception:
+        """A file that is not an image, or the share - told apart by the clock.
+
+        Nothing else is asked, and that is the point: asking the share why
+        would be another ten seconds. How long the read took says which it
+        was. A file that is not an image fails as soon as the decoder has
+        read its header; a file on a share that has gone fails when the
+        mount gives up.
+
+        It mattered because this read does not go through the repository.
+        Everything else learnt that a share had gone from the repository
+        refusing, while the one thing the user actually does - open the next
+        well - paid the ten seconds again at every click and ended in
+        "invalid image", naming the file as though the file were at fault.
+
+        A damaged file on a share that is merely slow reads as the share. A
+        reading is asked for straight away and takes it back, so the cost of
+        being wrong that way is one plate click, not a session.
+        """
+        if seconds < IMAGE_READ_IS_THE_SHARE_SECONDS:
+            return ValueError(f"invalid image: {path}")
+        self._note_the_share_failed()
+        self._check_shares()
+        return ImageSourceUnavailable(
+            self._image_root() or path,
+            f"the share did not answer for {path.name}",
+        )
 
     def _note_the_share_failed(self) -> None:
         """A read of the image share failed. Record it; touch nothing.

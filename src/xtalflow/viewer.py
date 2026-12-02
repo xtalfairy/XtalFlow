@@ -111,6 +111,7 @@ from xtalflow.infrastructure.mounts import (
     ShareReader,
     ShareState,
     mount_share,
+    mount_share_as_root,
 )
 from xtalflow.infrastructure.examples import load_examples
 from xtalflow.infrastructure.user_preferences import JsonUserPreferencesStore
@@ -354,6 +355,9 @@ class ViewerWindow(QMainWindow):
         self._plate_listing_poll.setInterval(200)
         self._plate_listing_poll.timeout.connect(self._take_plate_listings)
         self._share_check_busy = False
+        # Root's password for mounting, if this site's commands need it and
+        # somebody has given it. Memory only, for this window's life.
+        self._root_password: str | None = None
         self._share_reader = ShareReader()
         # Everything that reads the share goes through the repository, and
         # from here on it refuses while the share is away instead of waiting
@@ -3132,6 +3136,36 @@ class ViewerWindow(QMainWindow):
             return
         self._mount_share(state, command)
 
+    def _root_password_for_mounting(self, state: ShareState) -> str | None:
+        """Root's password, asked for once and kept for the session only.
+
+        Mounting cifs needs CAP_SYS_ADMIN, so a site that cannot give the
+        account the one command any other way gives it root's password
+        instead. Asked for, never stored: it lives in this window's memory
+        and goes when the window does. Nothing writes it down, because
+        nothing that writes it down can be taken back.
+
+        Once per session rather than once per share, because a reboot
+        leaves every share unmounted and the shares are then mounted one
+        after another - five dialogs for one decision.
+
+        None means the dialog was cancelled, which is not an error.
+        """
+        if self._root_password is not None:
+            return self._root_password
+        given, pressed = QInputDialog.getText(
+            self, f"Mount {state.label}",
+            f"Mounting {state.label} needs root on this computer.\n"
+            f"{state.path}\n\n"
+            "Root's password is used to run this site's mount command and is "
+            "kept only until XtalFlow is closed.",
+            QLineEdit.Password,
+        )
+        if not pressed or not given:
+            return None
+        self._root_password = given
+        return given
+
     def _mount_share(self, state: ShareState, command) -> None:
         """Run the site's mount command for one share, then read it again.
 
@@ -3140,14 +3174,31 @@ class ViewerWindow(QMainWindow):
         shows: a command can exit 0 having mounted something else, and a
         share can be mounted and still not answer.
         """
+        password = ""
+        if command.as_root:
+            password = self._root_password_for_mounting(state)
+            if password is None:
+                self.status_message_label.show_message(
+                    f"{state.label} was not mounted", 5000
+                )
+                return
         self.status_message_label.show_message(f"Mounting {state.label}…", 0)
         try:
             attempt = self._run_in_background(
                 f"Mounting {state.label}…",
-                lambda: mount_share(command, state.path),
+                (lambda: mount_share_as_root(command, state.path, password))
+                if command.as_root
+                else (lambda: mount_share(command, state.path)),
             )
         except OSError as error:
             attempt = MountAttempt(state.key, False, str(error), 0.0)
+        if command.as_root and not attempt.ran and (
+            "password was not accepted" in attempt.detail
+        ):
+            # Kept for the session only while it works. A wrong one kept
+            # would refuse every share for the rest of the day and look
+            # like the shares refusing.
+            self._root_password = None
         # The share, the mountpoint, how it ended and how long it took. Never
         # the command or anything it said: this site's command carries the
         # share's password on its own command line, and a log is read by
@@ -3177,7 +3228,8 @@ class ViewerWindow(QMainWindow):
             f"{state.label} was not mounted.\n\n{state.path}\n"
             f"{attempt.detail[:1].upper() + attempt.detail[1:]}\n\n"
             "Mounting needs root on this computer. If this is a permission "
-            "refusal, the administrator has to allow the one command - "
+            "refusal, the administrator has to allow the one command, or the "
+            "command has to be the kind that asks for root's password - "
             "XtalFlow cannot mount the share itself.",
         )
 
@@ -3199,9 +3251,11 @@ class ViewerWindow(QMainWindow):
         reader = self._share_reader
         found: dict[str, object] = {}
 
+        image_root = self._image_root()
+
         def work() -> None:
             try:
-                found["states"] = reader.read(settings)
+                found["states"] = reader.read(settings, image_root=image_root)
             except OSError as error:  # a mount table that cannot be read
                 found["error"] = error
 
@@ -3287,7 +3341,8 @@ class ViewerWindow(QMainWindow):
             deadline_seconds = STARTUP_SHARE_LOOK_SECONDS
         try:
             states = self._share_reader.read(
-                self.settings, deadline_seconds, wait_for=(IMAGE_SHARE,)
+                self.settings, deadline_seconds, wait_for=(IMAGE_SHARE,),
+                image_root=self._image_root(),
             )
         except OSError:
             # A mount table that cannot be read. Nothing is known, which
@@ -3300,6 +3355,21 @@ class ViewerWindow(QMainWindow):
             self._share_states = image_share + tuple(
                 state for state in self._share_states if state.key != IMAGE_SHARE
             )
+
+    def _image_root(self) -> Path | None:
+        """The folder the images are being read from, if it can be asked.
+
+        The repository's, not the settings': the window is given a
+        repository, and that is what reads the share. A reading taken at the
+        configured folder instead would refuse the images at a folder
+        nothing was reading - which is exactly what it did to a window built
+        on one folder while the settings named another.
+
+        None for a repository that keeps no root, where the configured
+        folder is the best there is.
+        """
+        root = getattr(self.repository, "root", None)
+        return Path(root) if root is not None else None
 
     def image_share_is_answering(self) -> bool:
         """Whether the last reading found the image share answering at all.
@@ -3703,6 +3773,7 @@ class ViewerWindow(QMainWindow):
         # started a worker, had its answers thrown away 200 ms later, and
         # paid the full tenth of a second again at every step of the walk.
         self._closing = True
+        self._root_password = None
         if self.review_store is not None:
             self.review_store.close()
         super().closeEvent(event)

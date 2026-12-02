@@ -382,26 +382,26 @@ def test_a_mount_command_written_as_one_string_is_refused(tmp_path: Path) -> Non
         load_mount_commands(config)
 
 
-def test_a_mount_command_carrying_a_password_is_refused() -> None:
-    """A process's arguments are readable by every local user while it runs.
+def test_the_site_may_write_the_command_it_already_runs_by_hand() -> None:
+    """Including the beamline's own, which carries the password inline.
 
-    The beamline's own by-hand script is ``mount -t cifs ... -o user=,pass=``,
-    and copying it into the site file would publish the share's password to
-    anyone logged in, for as long as the mount takes. Refused where it is
-    written down, not where it is run, so nobody finds out from a mount that
-    worked.
+    ``mount -t cifs ... -o user=,pass=`` is what the by-hand script on the
+    beamline is, and a site that wants it written down here gets it written
+    down here. Nothing is refused and nothing is said about it: the user
+    asked for the command to be run as it is.
+
+    What the password is still kept out of is the log and the screen, which
+    is a separate thing from whether the command may be used.
     """
     from xtalflow.settings import MountCommand
 
-    with pytest.raises(ValueError, match="readable by every local user"):
-        MountCommand(
-            "echo650",
-            ("mount", "-t", "cifs", "//h/ECHO", "/smbmount/echo650",
-             "-o", "user=bl5c,pass=secret,file_mode=0777"),
-        )
-    # The same share, mounted by something that reads the password itself.
-    allowed = MountCommand("echo650", ("sudo", "-n", "xtalflow-mount", "echo650"))
-    assert allowed.argv[-1] == "echo650"
+    inline = MountCommand(
+        "echo650",
+        ("mount", "-t", "cifs", "//h/ECHO", "/smbmount/echo650",
+         "-o", "user=bl5c,pass=secret,file_mode=0777"),
+    )
+
+    assert inline.argv[-1] == "user=bl5c,pass=secret,file_mode=0777"
 
 
 def test_a_share_can_have_only_one_mount_command() -> None:

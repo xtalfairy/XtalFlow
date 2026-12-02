@@ -22,6 +22,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
     QApplication,
     QHBoxLayout,
+    QInputDialog,
     QHeaderView,
     QMenuBar,
     QMessageBox,
@@ -9074,3 +9075,194 @@ def test_an_instrument_this_plan_sends_nothing_to_is_not_reported_away(
     window.close()
     app.processEvents()
 
+
+
+def test_the_image_share_is_read_where_the_images_are_being_read_from(
+    tmp_path: Path,
+) -> None:
+    """The repository's folder, not the configuration's.
+
+    The window is handed a repository, and that is what reads the share. A
+    reading taken at the configured folder instead refused the images at a
+    folder nothing was reading: a window built on a readable folder while
+    the settings named one that was not there answered "the share is not
+    answering" for a share that was perfectly fine, and no plate could be
+    opened for the whole session.
+    """
+    app = QApplication.instance() or QApplication([])
+    share = _share_with_one_plate(tmp_path / "share")
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        # Names a folder that is not there, as a clone without the
+        # gitignored fixtures does.
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=tmp_path / "not-here"),
+    )
+
+    assert window.image_share_is_answering(), (
+        "it read the configured folder instead of the one in use"
+    )
+    assert window.repository.load_plate("1070").plate_code == "1070"
+    state = next(
+        item for item in window._share_states if item.key == mounts.IMAGE_SHARE
+    )
+    assert state.path == share
+    window.close()
+    app.processEvents()
+
+
+def test_mounting_as_root_asks_once_and_keeps_the_password_nowhere(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Root's password is asked for once a session and written down nowhere.
+
+    Mounting cifs needs root and the window does not run as root, so a site
+    whose account cannot be given the one command any other way gives it
+    root's password. A reboot leaves every share unmounted, so the shares
+    are mounted one after another: asking per share would be five dialogs
+    for one decision. It lives in this window's memory and goes with it.
+    """
+    from xtalflow.settings import MountCommand
+
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    share.mkdir()
+    settings = replace(
+        DEFAULT_SETTINGS,
+        rmserver_root=share,
+        mount_commands=(
+            MountCommand(mounts.IMAGE_SHARE, ("mount", "/smbmount/rmserver"), True),
+            MountCommand("echo650", ("mount", "/smbmount/echo650"), True),
+        ),
+    )
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=settings,
+    )
+    prompts = []
+    monkeypatch.setattr(
+        QInputDialog, "getText",
+        lambda *args, **kwargs: prompts.append(args[2]) or ("s3cret", True),
+    )
+    plain = []
+    monkeypatch.setattr(
+        "xtalflow.viewer.mount_share",
+        lambda *args, **kwargs: plain.append(args) or None,
+    )
+    given = []
+
+    def as_root(command, path, password, **kwargs):
+        given.append((command.share, password))
+        return mounts.MountAttempt(command.share, True, "mounted", 0.2, 0)
+
+    monkeypatch.setattr("xtalflow.viewer.mount_share_as_root", as_root)
+    away = (
+        mounts.ShareState(
+            mounts.IMAGE_SHARE, "RMServer", share, False, "Host is down", exists=False
+        ),
+        mounts.ShareState(
+            "echo650", "ECHO 650", tmp_path / "echo", False, "not there", exists=False
+        ),
+    )
+
+    window._share_states = away
+    window._share_pressed(mounts.IMAGE_SHARE)
+    window._share_states = away
+    window._share_pressed("echo650")
+
+    assert [share_key for share_key, _ in given] == ["rmserver", "echo650"]
+    assert {password for _, password in given} == {"s3cret"}
+    assert len(prompts) == 1, "it asked for the password again for the second share"
+    assert "needs root on this computer" in prompts[0]
+    assert plain == [], "a command marked as_root was run without it"
+    # And nothing keeps it once the window is gone.
+    window.close()
+    app.processEvents()
+    assert window._root_password is None
+
+
+def test_a_root_password_that_was_refused_is_not_kept(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A wrong one kept would refuse every share for the rest of the day.
+
+    And it would look like the shares refusing, not like a typo: the lamp
+    stays red and the message is about mounting.
+    """
+    from xtalflow.settings import MountCommand
+
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    share.mkdir()
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(
+            DEFAULT_SETTINGS,
+            rmserver_root=share,
+            mount_commands=(
+                MountCommand(mounts.IMAGE_SHARE, ("mount", "/x"), True),
+            ),
+        ),
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        QInputDialog, "getText", lambda *args, **kwargs: ("wrong", True)
+    )
+    monkeypatch.setattr(
+        "xtalflow.viewer.mount_share_as_root",
+        lambda command, path, password, **kwargs: mounts.MountAttempt(
+            command.share, False, "the root password was not accepted", 0.2, 1
+        ),
+    )
+    window._share_states = (
+        mounts.ShareState(
+            mounts.IMAGE_SHARE, "RMServer", share, False, "Host is down", exists=False
+        ),
+    )
+
+    window._share_pressed(mounts.IMAGE_SHARE)
+
+    assert window._root_password is None
+    window.close()
+    app.processEvents()
+
+
+def test_cancelling_the_root_password_mounts_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from xtalflow.settings import MountCommand
+
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    share.mkdir()
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(
+            DEFAULT_SETTINGS,
+            rmserver_root=share,
+            mount_commands=(
+                MountCommand(mounts.IMAGE_SHARE, ("mount", "/x"), True),
+            ),
+        ),
+    )
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("", False))
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("it mounted after the password dialog was cancelled")
+
+    monkeypatch.setattr("xtalflow.viewer.mount_share_as_root", refuse)
+    monkeypatch.setattr("xtalflow.viewer.mount_share", refuse)
+    window._share_states = (
+        mounts.ShareState(
+            mounts.IMAGE_SHARE, "RMServer", share, False, "Host is down", exists=False
+        ),
+    )
+
+    window._share_pressed(mounts.IMAGE_SHARE)
+
+    assert window._root_password is None
+    window.close()
+    app.processEvents()

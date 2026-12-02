@@ -87,6 +87,9 @@ def load_mount_commands(config_path: Path | None) -> tuple[MountCommand, ...]:
     mountpoint becomes two arguments, and a site that wrote one would find
     out by having the wrong thing mounted.
 
+    ``as_root`` asks for root's password when the command is run, for a site
+    where mounting needs root and nothing lets the account do it.
+
     Empty when the file has no such section, which is every site that has
     not written its commands down. Nothing is invented for them.
     """
@@ -116,8 +119,15 @@ def load_mount_commands(config_path: Path | None) -> tuple[MountCommand, ...]:
             raise InstrumentConfigurationError(
                 f"mounts[{index}].command must be a non-empty array of arguments"
             )
+        as_root = entry.get("as_root", False)
+        if not isinstance(as_root, bool):
+            raise InstrumentConfigurationError(
+                f"mounts[{index}].as_root must be true or false"
+            )
         try:
-            commands.append(MountCommand(share, tuple(str(part) for part in argv)))
+            commands.append(
+                MountCommand(share, tuple(str(part) for part in argv), as_root)
+            )
         except ValueError as error:
             raise InstrumentConfigurationError(
                 f"mounts[{index}] is invalid: {error}"

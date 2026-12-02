@@ -370,3 +370,133 @@ def test_what_a_failed_mount_says_never_carries_the_password(
     # And the whole of it, wherever it is quoted from.
     assert "hunter2" not in mounts.without_credentials(Finished.stderr)
     assert "pass=***" in mounts.without_credentials(Finished.stderr)
+
+
+def _fake_su(directory: Path, right_password: str) -> Path:
+    """A stand-in for ``su``: insists on a terminal, then asks for a password."""
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / "su"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys, subprocess\n"
+        "if not os.isatty(0):\n"
+        "    sys.stderr.write('su: must be run from a terminal\\n')\n"
+        "    raise SystemExit(1)\n"
+        "sys.stdout.write('Password: ')\n"
+        "sys.stdout.flush()\n"
+        "given = sys.stdin.readline().strip()\n"
+        "sys.stdout.write('\\n')\n"
+        f"if given != {right_password!r}:\n"
+        "    sys.stdout.write('su: Authentication failure\\n')\n"
+        "    raise SystemExit(1)\n"
+        "command = sys.argv[sys.argv.index('-c') + 1]\n"
+        "raise SystemExit(subprocess.run(command, shell=True).returncode)\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_the_root_password_mounts_what_sudo_cannot(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """su is the only way across here, and su insists on a terminal.
+
+    The operating accounts have no sudoers rule for mount, so sudo refuses
+    whatever password it is handed; su asks for root's own password instead.
+    Given a pipe it says "must be run from a terminal" and stops, so the
+    mount runs on a pseudo-terminal - which is the whole reason this is not
+    simply subprocess.run with the password on stdin.
+    """
+    from xtalflow.settings import MountCommand
+
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: False)
+    monkeypatch.setattr(mounts, "_SU", str(_fake_su(tmp_path / "bin", "s3cret")))
+    landed = tmp_path / "mounted by the command"
+
+    attempt = mounts.mount_share_as_root(
+        MountCommand("echo650", ("touch", str(landed))), tmp_path, "s3cret"
+    )
+
+    assert attempt.ran, attempt.detail
+    assert attempt.exit_status == 0
+    # One argument, though the path has two spaces in it.
+    assert landed.is_file(), "the command did not run, or its path was split"
+
+
+def test_a_wrong_root_password_says_so_and_not_something_about_mount(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from xtalflow.settings import MountCommand
+
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: False)
+    monkeypatch.setattr(mounts, "_SU", str(_fake_su(tmp_path / "bin", "s3cret")))
+
+    attempt = mounts.mount_share_as_root(
+        MountCommand("echo650", ("true",)), tmp_path, "wrong"
+    )
+
+    assert not attempt.ran
+    assert attempt.detail == "the root password was not accepted"
+
+
+def test_the_root_password_is_never_in_what_comes_back(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A terminal still echoing hands the password straight back.
+
+    su turns the echo off while it asks, and a su that is wrapped, replaced
+    or simply misbehaving may not. The first thing in the transcript is then
+    the password itself. Whatever is shown or logged has it taken out.
+    """
+    from xtalflow.settings import MountCommand
+
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: False)
+    echoing = tmp_path / "bin"
+    echoing.mkdir(parents=True)
+    script = echoing / "su"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stdout.write('Password: ')\n"
+        "sys.stdout.flush()\n"
+        "given = sys.stdin.readline()\n"
+        "sys.stdout.write(given)\n"  # the echo a terminal would have made
+        "sys.stdout.write('su: something else went wrong\\n')\n"
+        "raise SystemExit(3)\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(mounts, "_SU", str(script))
+
+    attempt = mounts.mount_share_as_root(
+        MountCommand("echo650", ("true",)), tmp_path, "s3cret-in-the-clear"
+    )
+
+    assert "s3cret-in-the-clear" not in attempt.detail, attempt.detail
+    assert attempt.exit_status == 3
+
+
+def test_a_root_mount_that_never_finishes_is_killed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A su waiting on a prompt nobody reads would sit there all session."""
+    from xtalflow.settings import MountCommand
+
+    monkeypatch.setattr(mounts, "is_network_mount", lambda path, table=None: False)
+    waiting = tmp_path / "bin"
+    waiting.mkdir(parents=True)
+    script = waiting / "su"
+    script.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setattr(mounts, "_SU", str(script))
+
+    started = time.monotonic()
+    attempt = mounts.mount_share_as_root(
+        MountCommand("echo650", ("true",)), tmp_path, "s3cret", deadline_seconds=1.0
+    )
+    waited = time.monotonic() - started
+
+    assert not attempt.ran
+    assert "did not finish within" in attempt.detail
+    assert waited < 5.0, f"it waited {waited:.1f} s past its own deadline"

@@ -7,13 +7,20 @@ would succeed locally while the instrument never receives the worksheet.
 from __future__ import annotations
 
 import os
+import pty
 import re
+import select
+import shlex
+import signal
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+
+# Looked up on PATH by name, so a test can put its own in front of it.
+_SU = "su"
 
 NETWORK_FILESYSTEMS = frozenset({"cifs", "smb3", "smbfs", "nfs", "nfs4"})
 LINUX_MOUNT_TABLE = Path("/proc/self/mounts")
@@ -162,8 +169,17 @@ NOT_ANSWERING = "not answering"
 LOOK_DEADLINE_SECONDS = 5.0
 
 
-def _shares_wanted(settings):
-    wanted = [(IMAGE_SHARE, IMAGE_SHARE_LABEL, settings.rmserver_root, "image")]
+def _shares_wanted(settings, image_root: Path | None = None):
+    """Every share to look at, the image share first.
+
+    ``image_root`` is the folder the images are actually being read from,
+    which is the repository's, not the configuration's. They are the same
+    thing on an operating workstation and need not be: a window given a
+    repository on one folder while the settings name another would have had
+    its image share read - and refused - at the folder nothing was reading.
+    """
+    root = settings.rmserver_root if image_root is None else image_root
+    wanted = [(IMAGE_SHARE, IMAGE_SHARE_LABEL, root, "image")]
     wanted.extend(
         (item.instrument, item.label, item.output_directory, item.worksheet.value)
         for item in settings.instruments
@@ -171,7 +187,9 @@ def _shares_wanted(settings):
     return wanted
 
 
-def share_states(settings) -> tuple[ShareState, ...]:
+def share_states(
+    settings, image_root: Path | None = None
+) -> tuple[ShareState, ...]:
     """Every share this installation depends on, one after another.
 
     Kept for callers outside the window, where waiting is what is wanted.
@@ -181,7 +199,7 @@ def share_states(settings) -> tuple[ShareState, ...]:
     table = _MountTable()
     return tuple(
         share_state(key, label, path, table, group=group)
-        for key, label, path, group in _shares_wanted(settings)
+        for key, label, path, group in _shares_wanted(settings, image_root)
     )
 
 
@@ -216,6 +234,7 @@ class ShareReader:
         settings,
         deadline_seconds: float | None = None,
         wait_for: tuple[str, ...] | None = None,
+        image_root: Path | None = None,
     ) -> tuple[ShareState, ...]:
         """Look at every share, waiting at most the deadline for the lot.
 
@@ -233,7 +252,7 @@ class ShareReader:
         into startup for everybody. A share not waited for is reported as
         not answering, as any share whose look is still out is.
         """
-        wanted = _shares_wanted(settings)
+        wanted = _shares_wanted(settings, image_root)
         table = _MountTable()
         started = []
         for key, label, path, group in wanted:
@@ -405,3 +424,142 @@ def _last_line(output: str | None, limit: int = 200) -> str:
     if not lines:
         return ""
     return lines[-1][:limit]
+
+
+ROOT_USER = "root"
+
+
+def mount_share_as_root(
+    command,
+    path: Path,
+    password: str,
+    deadline_seconds: float = MOUNT_DEADLINE_SECONDS,
+) -> MountAttempt:
+    """Run the command as root, answering ``su``'s prompt with ``password``.
+
+    Mounting cifs needs CAP_SYS_ADMIN, which means root, and the window does
+    not run as root. ``sudo`` is the ordinary way across and is no way at all
+    here: the operating accounts have no sudoers rule for mount, so sudo
+    refuses whatever password it is handed. ``su`` asks for root's own
+    password instead - and insists on a terminal to ask on. Given a pipe it
+    says "must be run from a terminal" and stops, so one is made for it.
+
+    The password goes to that terminal and nowhere else. Not into the
+    command's arguments, where /proc shows them to every local user for as
+    long as the process runs; not to disk; not to the log; and scrubbed out
+    of whatever the command said before any of that is shown.
+
+    The command itself is this site's, as written. It is quoted into one
+    string because that is what ``su -c`` takes, with each argument quoted
+    on its own, so a mountpoint with a space in it stays one argument.
+    """
+    started = time.monotonic()
+    try:
+        if is_network_mount(path):
+            return MountAttempt(
+                command.share,
+                False,
+                "the share is already mounted and is not answering, so "
+                "mounting it again would only stack a second mount on it. "
+                "It has to be taken down first.",
+                time.monotonic() - started,
+            )
+    except OSError as error:
+        return MountAttempt(
+            command.share, False,
+            f"what is mounted could not be read: {error}",
+            time.monotonic() - started,
+        )
+    argv = [_SU, ROOT_USER, "-c", shlex.join(command.argv)]
+    try:
+        pid, handle = pty.fork()
+    except OSError as error:
+        return MountAttempt(
+            command.share, False,
+            f"no terminal could be made to ask for the password: {error}",
+            time.monotonic() - started,
+        )
+    if pid == 0:  # pragma: no cover - the child never returns
+        try:
+            os.execvp(argv[0], argv)
+        finally:
+            os._exit(127)
+    said, status = _answer_the_password_prompt(
+        pid, handle, password, started + deadline_seconds
+    )
+    seconds = time.monotonic() - started
+    # Whatever came back, with the password taken out of it: su turns the
+    # terminal's echo off while it asks, but a su that never got as far as
+    # asking leaves it on, and then the first thing in there is the password.
+    said = without_credentials(said.replace(password, "***") if password else said)
+    if status is None:
+        return MountAttempt(
+            command.share, False,
+            f"the mount command did not finish within {deadline_seconds:.0f} s",
+            seconds,
+        )
+    if status == 0:
+        return MountAttempt(command.share, True, "mounted", seconds, 0)
+    last = _last_line(said)
+    detail = f"the mount command failed ({status})"
+    if "uthentication" in said or "incorrect password" in said.casefold():
+        detail = "the root password was not accepted"
+    elif last:
+        detail += f": {last}"
+    return MountAttempt(command.share, False, detail, seconds, status)
+
+
+def _answer_the_password_prompt(
+    pid: int, handle: int, password: str, deadline: float
+) -> tuple[str, int | None]:
+    """Read the terminal, answer the prompt once, and reap the child.
+
+    Returns what was said and the child's exit status, or None for a child
+    that outlived the deadline and was killed.
+    """
+    said: list[str] = []
+    answered = not password
+    status: int | None = None
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                ready, _, _ = select.select([handle], [], [], min(left, 0.2))
+            except OSError:
+                break
+            if ready:
+                try:
+                    chunk = os.read(handle, 4096)
+                except OSError:
+                    # The child closed its end: it has finished talking.
+                    chunk = b""
+                if chunk:
+                    said.append(chunk.decode("utf-8", "replace"))
+                    if not answered and "assword" in said[-1]:
+                        try:
+                            os.write(handle, password.encode("utf-8") + b"\n")
+                        except OSError:
+                            break
+                        answered = True
+                    continue
+            waited, raw = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                status = os.waitstatus_to_exitcode(raw)
+                break
+    finally:
+        if status is None:
+            # Out of time, or the terminal broke. Either way the child is
+            # not ours to leave behind: a su waiting on a prompt nobody is
+            # reading would sit there for as long as the window is open.
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        try:
+            os.close(handle)
+        except OSError:
+            pass
+    return "".join(said), status

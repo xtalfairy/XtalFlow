@@ -7,7 +7,6 @@ line arguments may override the defaults without changing source code.
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -55,10 +54,6 @@ class InstrumentDestination:
             )
 
 
-# An option that carries a secret, in any of the spellings mount.cifs takes.
-_SECRET_IN_ARGUMENT = re.compile(r"(?i)\b(pass|passwd|password|sec)=")
-
-
 @dataclass(frozen=True)
 class MountCommand:
     """What this site runs to mount one share, read from its config file.
@@ -78,6 +73,10 @@ class MountCommand:
 
     share: str
     argv: tuple[str, ...]
+    # Whether running it needs root's password asked for. Mounting cifs
+    # needs CAP_SYS_ADMIN and the window does not run as root; a site whose
+    # account cannot be given the one command any other way says so here.
+    as_root: bool = False
 
     def __post_init__(self) -> None:
         if not self.share.strip():
@@ -85,16 +84,6 @@ class MountCommand:
         object.__setattr__(self, "argv", tuple(str(part) for part in self.argv))
         if not self.argv or not self.argv[0].strip():
             raise ValueError(f"mount command for {self.share!r} is empty")
-        carried = _SECRET_IN_ARGUMENT.search(" ".join(self.argv))
-        if carried is not None:
-            raise ValueError(
-                f"the mount command for {self.share!r} carries a password in its "
-                f"arguments ({carried.group(1)}=). A process's arguments are "
-                "readable by every local user for as long as it runs, so this "
-                "one would hand the share's password to anyone logged in. Put "
-                "the credentials in a root-only file and name a command that "
-                "reads them, such as a wrapper allowed by one sudoers rule."
-            )
 
 
 def standard_instruments(

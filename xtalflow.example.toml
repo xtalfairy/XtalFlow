@@ -74,32 +74,38 @@ label = "SHIFTER 2"
 # run without a shell, so nothing in it is split or expanded - a mountpoint
 # with a space in it stays one argument. A single string is refused.
 #
-# THE COMMAND MUST NOT CARRY THE PASSWORD. A process's arguments are readable
-# by every local user through /proc for as long as it runs, so
-#
-#     command = ["mount", "-t", "cifs", "//host/share", "/smbmount/echo650",
-#                "-o", "user=acct,pass=secret"]
-#
-# would hand the share's password to anyone logged in. XtalFlow refuses a
-# command written that way rather than running it. Put the credentials in a
-# root-only file and name something that reads them.
-#
-# Mounting a cifs share needs root, and the window does not run as root. At
-# BL-5C as it stands there is no way for it to succeed: mount.cifs is not
-# setuid, fstab has no entries with "user", and the operating accounts have
-# no sudoers rule for mount - so this section is left out there and the lamp
-# only re-checks. What would make it work is an administrator's decision, not
-# the program's: a root-owned wrapper that takes only the known share names
-# and reads the credentials from a root-only file, allowed by one narrow
-# sudoers rule. XtalFlow would then be configured with
+# "as_root" asks for root's password when the command is run and runs it as
+# root. Mounting cifs needs CAP_SYS_ADMIN, so unless the site has arranged
+# otherwise this is what makes the click work at all - at BL-5C as it stands
+# mount.cifs is not setuid, fstab has no entries with "user", and the
+# operating accounts have no sudoers rule for mount. The password is asked
+# for once a session, kept in the window's memory only, and never written to
+# disk or to the log.
 #
 #     [[mounts]]
-#     share = "echo650"
-#     command = ["sudo", "-n", "/usr/local/sbin/xtalflow-mount", "echo650"]
+#     share = "rmserver"
+#     as_root = true
+#     command = [
+#       "mount", "-t", "cifs", "//192.168.124.252/Formulatrix",
+#       "/smbmount/rmserver", "-o", "user=ACCOUNT,pass=PASSWORD",
+#     ]
 #
-# "-n" matters: without a sudoers rule sudo then fails at once instead of
-# waiting for a password nobody can type into a window, and the lamp can say
-# that mounting is not permitted on this computer.
+# The other way, which needs an administrator once and then no password at
+# all: a root-owned wrapper that takes only the known share names and reads
+# the credentials from a root-only file, allowed by one narrow sudoers rule.
+#
+#     [[mounts]]
+#     share = "rmserver"
+#     command = ["sudo", "-n", "/usr/local/sbin/xtalflow-mount", "rmserver"]
+#
+# "-n" matters there: without the rule sudo fails at once instead of waiting
+# for a password nobody can type into a window.
+#
+# Worth knowing about the first form: while the command runs, its arguments
+# are readable by every local user through /proc, so the password in it is
+# readable by anyone logged in at that moment. XtalFlow keeps it out of the
+# log and off the screen - mount.cifs --verbose echoes the options it was
+# given - but it cannot keep it out of the command's own arguments.
 #
 # A share that is already mounted is never mounted again, even when its lamp
 # is red. A share whose host is switched off stays mounted and answers

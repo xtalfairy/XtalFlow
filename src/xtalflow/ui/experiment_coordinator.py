@@ -1747,7 +1747,16 @@ class ExperimentCoordinator:
             count = sum(len(item.rows) for item in files)
             kind = destination.worksheet.value.upper()
             paths = saved.get(destination.instrument, [])
-            if len(paths) == 1:
+            if not files:
+                # This plan sends nothing here, so whether the instrument can
+                # be reached is not a fact about this experiment. A condition
+                # test that dispenses nothing - the same drops harvested at
+                # several times - makes no ECHO worksheet, and the ECHO PC is
+                # switched off most days: the row said "not connected" about
+                # a machine this experiment never needed, which reads as
+                # something to fix before saving.
+                where = "nothing to send"
+            elif len(paths) == 1:
                 where = str(paths[0])
             elif paths:
                 where = f"{paths[0].parent}/{', '.join(path.name for path in paths)}"
@@ -1788,7 +1797,7 @@ class ExperimentCoordinator:
                     for additive in plan.design.additives if additive.id in allocations
                 ),
             )
-            if self._source_record_is_away():
+            if allocations and self._source_record_is_away():
                 # The bench instruction that the missing record turns into:
                 # nobody can say which wells are free, so start from a plate
                 # where every well is.

@@ -9007,3 +9007,70 @@ def test_a_red_lamp_with_no_command_configured_only_looks_again(
 
     window.close()
     app.processEvents()
+
+
+def test_an_instrument_this_plan_sends_nothing_to_is_not_reported_away(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Whether the ECHO is on is not a fact about an experiment it is not in.
+
+    A condition test that dispenses nothing - the same drops harvested at
+    several times - makes no ECHO worksheet, and a raw-crystal plan only
+    harvests. The ECHO PC is switched off most days on purpose, so its row
+    said "not connected · will wait in ..." about a machine the experiment
+    never needed, which reads as something to fix before saving, and the
+    question before saving asked about it too.
+    """
+    from xtalflow.domain.instruments import WorksheetKind
+    from xtalflow.infrastructure.worksheet_exporter import worksheets_for
+
+    app = QApplication.instance() or QApplication([])
+    (tmp_path / "shifter1").mkdir()
+    (tmp_path / "shifter2").mkdir()
+    settings = replace(
+        DEFAULT_SETTINGS,
+        worksheet_staging_directory=tmp_path / "staging",
+        instruments=standard_instruments(
+            tmp_path / "missing-echo", tmp_path / "shifter1", tmp_path / "shifter2"
+        ),
+        create_missing_instrument_roots=False,
+        pending_worksheet_directory=tmp_path / "pending",
+    )
+    window, store, editor = _fragment_plan_window(tmp_path, settings)
+    # A plan whose worksheets go to the harvesting stations and nowhere else.
+    monkeypatch.setattr(
+        "xtalflow.ui.experiment_coordinator.worksheets_for",
+        lambda plan: {
+            WorksheetKind.SHIFTER:
+                worksheets_for(plan)[WorksheetKind.SHIFTER],
+        },
+    )
+    questioned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: questioned.append(args[2]) or QMessageBox.Save,
+    )
+    assert window.experiments._finalize_plan(editor) is not None
+    window.experiments.go_to_step(WorkflowStep.WORKSHEETS)
+    _wait_for_share_reading(app, window)
+    assert not window.share_is_mounted("echo650"), "the ECHO had to be away here"
+
+    step = editor.worksheets_step
+    rows = {
+        step.instrument_table.item(row, 0).text():
+            step.instrument_table.item(row, 3).text()
+        for row in range(step.instrument_table.rowCount())
+    }
+
+    assert rows["ECHO 650"] == "nothing to send", rows["ECHO 650"]
+    assert rows["SHIFTER 1"].startswith(str(tmp_path / "shifter1"))
+
+    window.experiment_page.primary_button.click()
+
+    assert questioned == [], (
+        "it asked about an instrument this experiment sends nothing to"
+    )
+    window.close()
+    app.processEvents()
+

@@ -1208,9 +1208,26 @@ class ViewerWindow(QMainWindow):
                 unavailable = error
         else:
             self.project_controller.create_project("Untitled Workspace")
-        self._show_active_review()
+        try:
+            self._show_active_review()
+        except IMAGE_SOURCE_ERRORS as error:
+            # The plate was listed from the cache and its image was not
+            # there. Same ending as a listing that could not be read.
+            unavailable = unavailable or error
         if unavailable is not None:
             self._show_images_unavailable(unavailable)
+
+    def _show_active_review_without_images(self, error: Exception) -> None:
+        """Take up the review and say its images cannot be read.
+
+        Taking it up may fail the same way, and the second failure is the
+        first one over again rather than news.
+        """
+        try:
+            self._show_active_review()
+        except IMAGE_SOURCE_ERRORS:
+            pass
+        self._show_images_unavailable(error)
 
     def _show_images_unavailable(self, error: Exception) -> None:
         self.navigation_label.setText("Images unavailable")
@@ -1499,10 +1516,13 @@ class ViewerWindow(QMainWindow):
         try:
             self.project_controller.open_project(project_id)
         except IMAGE_SOURCE_ERRORS as error:
-            self._show_active_review()
-            self._show_images_unavailable(error)
+            self._show_active_review_without_images(error)
             return False
-        self._show_active_review()
+        try:
+            self._show_active_review()
+        except IMAGE_SOURCE_ERRORS as error:
+            self._show_active_review_without_images(error)
+            return False
         return True
 
     def _adopt_active_review(self) -> None:
@@ -2281,7 +2301,15 @@ class ViewerWindow(QMainWindow):
         if not moved:
             return False
         self.status_message_label.show_message("Review checkpoint saved", 2000)
-        self._show_current_image()
+        try:
+            self._show_current_image()
+        except IMAGE_SOURCE_ERRORS as error:
+            # The move happened and was saved; it is the picture that is
+            # missing. Said on the status line and not in a box: a walk
+            # meets this at every step, and eight boxes say nothing the
+            # first one did not. Unsaid, it went to the excepthook, which
+            # writes to a log nobody is looking at.
+            self.status_message_label.show_message(str(error))
         self._set_save_status("saved")
         self.image_set_model.refresh_counts()
         return True
@@ -2298,7 +2326,11 @@ class ViewerWindow(QMainWindow):
             return False
         if not moved:
             return False
-        self._show_active_review()
+        try:
+            self._show_active_review()
+        except IMAGE_SOURCE_ERRORS as error:
+            self.status_message_label.show_message(str(error))
+            return True
         self.status_message_label.show_message("Moved to another plate", 2000)
         return True
 
@@ -2318,14 +2350,18 @@ class ViewerWindow(QMainWindow):
         if self._is_on_the_image_share(image.path) and (
             not self.image_share_is_answering()
         ):
-            raise ImageSourceUnavailable(
-                self._image_root() or image.path, "the share is not answering"
+            raise self._nothing_to_show(
+                ImageSourceUnavailable(
+                    self._image_root() or image.path, "the share is not answering"
+                )
             )
         started = time.monotonic()
         pixmap = QPixmap(str(image.path))
         if pixmap.isNull():
-            raise self._why_the_image_would_not_read(
-                image.path, time.monotonic() - started
+            raise self._nothing_to_show(
+                self._why_the_image_would_not_read(
+                    image.path, time.monotonic() - started
+                )
             )
         targets = self.controller.current_targets
         self.image_canvas.set_image(pixmap, targets)
@@ -3447,6 +3483,20 @@ class ViewerWindow(QMainWindow):
         """
         root = getattr(self.repository, "root", None)
         return Path(root) if root is not None else None
+
+    def _nothing_to_show(self, error: Exception) -> Exception:
+        """Empty the canvas, because the well it was drawn for has moved on.
+
+        By the time the image is read the move has happened: the plate map
+        and the path beside it are on the new well while the canvas still
+        holds the last well's picture and its positions. Left there it is
+        not a stale picture - it is the wrong well under the right name, and
+        a position placed on it, or a boundary confirmed on it, would be
+        recorded against the well the controller moved to.
+        """
+        self.image_canvas.clear_image()
+        self._manual_calibration_points = None
+        return error
 
     def _is_on_the_image_share(self, path: Path) -> bool:
         """Whether this file is one the image share answers for."""

@@ -9578,3 +9578,62 @@ def test_a_file_that_is_simply_not_an_image_is_not_blamed_on_the_share(
     )
     window.close()
     app.processEvents()
+
+
+def test_a_walk_onto_a_share_that_went_shows_no_other_wells_picture(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The move happens before the image is read, so the canvas must empty.
+
+    The plate map and the path beside it are on the new well by then. The
+    last well's picture left under them is not stale, it is the wrong well
+    under the right name - and a position placed on it, or a boundary
+    confirmed on it, is recorded against the well the controller moved to.
+
+    And the step must not raise out of the slot: it went to the excepthook,
+    which writes to a log nobody is looking at, so the walk ran on in
+    silence.
+    """
+    app = QApplication.instance() or QApplication([])
+    share = _share_with_two_wells(tmp_path / "share")
+    window = ViewerWindow(
+        RockMakerImageRepository(share),
+        SQLiteReviewStore(tmp_path / "reviews.sqlite3"),
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    _wait_for_share_reading(app, window)
+    window.load_plate("1070", SWISSCI_MIDI_3_LENS)
+    assert not window.image_canvas.pixmap().isNull()
+
+    # The share goes while the plate is open and listed.
+    monkeypatch.setattr("xtalflow.viewer.QPixmap", lambda path: QPixmap())
+    window._share_dropped = True
+
+    assert window.show_next() is True, "the move itself is not the share's to refuse"
+
+    assert window.image_canvas.pixmap().isNull(), (
+        "the previous well's picture is still under the new well's name"
+    )
+    assert window.image_canvas._targets == (), (
+        "the previous well's positions are still drawn"
+    )
+    assert "not answering" in window.status_message_label.message()
+    # Every step after it, in silence as far as the exception hook is
+    # concerned - the walk is what this is for.
+    for _ in range(3):
+        window.show_next()
+    window.close()
+    app.processEvents()
+
+
+def _share_with_two_wells(root: Path, plate_code: str = "1070") -> Path:
+    """The RockMaker layout with two wells, so the walk has somewhere to go."""
+    shard = RockMakerImageRepository.shard_for(plate_code)
+    batch = root / shard / f"plateID_{plate_code}" / "batchID_5947"
+    for well in (1, 2):
+        profile = batch / f"wellNum_{well}" / "profileID_1"
+        profile.mkdir(parents=True, exist_ok=True)
+        image = QImage(16, 16, QImage.Format_RGB32)
+        image.fill(0xFF808080)
+        assert image.save(str(profile / "d1_r1_ef.jpg"), "JPEG")
+    return root

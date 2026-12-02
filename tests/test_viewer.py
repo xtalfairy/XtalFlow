@@ -9335,3 +9335,160 @@ def test_a_share_that_drops_mid_session_is_paid_for_once(
     assert window.repository.load_plate("1070").plate_code == "1070"
     window.close()
     app.processEvents()
+
+
+def test_opening_an_experiment_reads_its_plates_off_the_window_thread(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Every plate, and none of them read on the thread that draws.
+
+    An experiment's selected wells are its reviewed positions, and its
+    plan's crystals are built from those, so this is one of the few places
+    that cannot work from what is known so far: a count that left a plate
+    out would be a plan and a worksheet that left one out. It still must
+    not read the share here - eleven plates of the operating project were
+    1056 stat and 1056 scandir calls on this thread, 4.8 s of a resume.
+    """
+    import threading
+
+    from xtalflow.domain import Project
+    from xtalflow.infrastructure import rmserver
+
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    for code in ("1070", "1071", "1072"):
+        _share_with_one_plate(share, code)
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    project = Project.create("Three plates")
+    for code in ("1070", "1071", "1072"):
+        project.add_image_set(
+            code, 5947, "profileID_1", f"{code}:5947:1:1:profileID_1",
+            SWISSCI_MIDI_3_LENS.id, SWISSCI_MIDI_3_LENS.version,
+        )
+    store.workspace.save_project(project)
+    store.workspace.save_last_open_project(project.id)
+    window = ViewerWindow(
+        RockMakerImageRepository(share), store,
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    _wait_for_share_reading(app, window)
+    # The plate that was open is read while the window is built; forget the
+    # lot so that reading them is what this measures.
+    window.project_controller._plate_cache.clear()
+    read_by = []
+    scandir = rmserver.os.scandir
+
+    def record(directory):
+        read_by.append(threading.current_thread().name)
+        return scandir(directory)
+
+    monkeypatch.setattr(rmserver.os, "scandir", record)
+
+    window.read_the_projects_plates_now()
+
+    assert read_by, "it read nothing at all"
+    on_the_window = [name for name in read_by if name == "MainThread"]
+    assert on_the_window == [], (
+        f"{len(on_the_window)} of {len(read_by)} folder reads were on the "
+        "thread that draws"
+    )
+    # And every plate is there afterwards, which is what the counting needs.
+    assert window.project_controller.image_sets_awaiting_listing() == ()
+    window.close()
+    app.processEvents()
+
+
+def test_counting_a_project_after_that_asks_the_share_for_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Which is the point: the counting then needs the database only."""
+    from xtalflow.domain import Project
+    from xtalflow.infrastructure import rmserver
+
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    for code in ("1070", "1071"):
+        _share_with_one_plate(share, code)
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    project = Project.create("Two plates")
+    for code in ("1070", "1071"):
+        project.add_image_set(
+            code, 5947, "profileID_1", f"{code}:5947:1:1:profileID_1",
+            SWISSCI_MIDI_3_LENS.id, SWISSCI_MIDI_3_LENS.version,
+        )
+    store.workspace.save_project(project)
+    store.workspace.save_last_open_project(project.id)
+    window = ViewerWindow(
+        RockMakerImageRepository(share), store,
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    _wait_for_share_reading(app, window)
+    window.read_the_projects_plates_now()
+
+    def refuse(directory):
+        raise AssertionError("the counting asked the share")
+
+    monkeypatch.setattr(rmserver.os, "scandir", refuse)
+
+    summaries = window.project_controller.project_target_summaries()
+
+    assert summaries == () or summaries, "it ran, which is all this asks"
+    window.close()
+    app.processEvents()
+
+
+def test_an_editor_taking_its_selected_wells_does_not_read_the_share_here(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The path that cost 4.8 s of a resume with the share up.
+
+    Opening an experiment asks the project for every position in it, which
+    needs every plate listed, and that was read right here: 1056 stat and
+    1056 scandir calls on the thread that draws. The listings come off a
+    worker now and only the database is read on this thread.
+    """
+    import threading
+
+    from xtalflow.domain import Project
+    from xtalflow.infrastructure import rmserver
+
+    app = QApplication.instance() or QApplication([])
+    share = tmp_path / "share"
+    for code in ("1070", "1071", "1072"):
+        _share_with_one_plate(share, code)
+    store = SQLiteReviewStore(tmp_path / "reviews.sqlite3")
+    project = Project.create("Three plates")
+    for code in ("1070", "1071", "1072"):
+        project.add_image_set(
+            code, 5947, "profileID_1", f"{code}:5947:1:1:profileID_1",
+            SWISSCI_MIDI_3_LENS.id, SWISSCI_MIDI_3_LENS.version,
+        )
+    store.workspace.save_project(project)
+    store.workspace.save_last_open_project(project.id)
+    window = ViewerWindow(
+        RockMakerImageRepository(share), store,
+        settings=replace(DEFAULT_SETTINGS, rmserver_root=share),
+    )
+    _wait_for_share_reading(app, window)
+    editor = window.experiments.start_experiment(PlanType.RAW_CRYSTAL)
+    # Nothing is listed, as it is not after a restart.
+    window.project_controller._plate_cache.clear()
+    read_by = []
+    scandir = rmserver.os.scandir
+
+    def record(directory):
+        read_by.append(threading.current_thread().name)
+        return scandir(directory)
+
+    monkeypatch.setattr(rmserver.os, "scandir", record)
+
+    window.experiments._sync_editor_selection(editor)
+
+    assert read_by, "nothing read the plates, so this measures nothing"
+    on_the_window = [name for name in read_by if name == "MainThread"]
+    assert on_the_window == [], (
+        f"{len(on_the_window)} of {len(read_by)} folder reads were on the "
+        "thread that draws"
+    )
+    window.close()
+    app.processEvents()

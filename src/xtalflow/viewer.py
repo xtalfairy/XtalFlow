@@ -2888,6 +2888,55 @@ class ViewerWindow(QMainWindow):
             return
         self._plate_listing_poll.start()
 
+    def read_the_projects_plates_now(self) -> None:
+        """Read every unread plate in the project, off this thread, now.
+
+        For the places that cannot work from what is known so far. Opening
+        an experiment takes its reviewed positions as its selected wells and
+        builds the plan's crystals from them, so a count that left a plate
+        out would be a plan that left a plate out - and a worksheet that
+        left one out. A panel can show what it has and fill in; a worksheet
+        cannot.
+
+        What they can do is not read the share on this thread. The counting
+        needs the database and the database belongs to this thread, so the
+        counting stays here - the listings do not. Measured on the operating
+        account's project of eleven plates, resumed with the share up: 1056
+        stat and 1056 scandir calls on the thread that draws, 4.8 s of it.
+        Read here, this thread does the database and nothing else, and the
+        window keeps drawing and says what it is waiting for.
+
+        A share that cannot be read leaves what was read already and stops.
+        Whoever asked meets the same refusal a moment later and has its own
+        way of saying so; it is not this method's to announce.
+        """
+        if self._closing:
+            return
+        awaiting = self.project_controller.image_sets_awaiting_listing()
+        if not awaiting:
+            return
+        # The background reader is about to read these same plates. Told to
+        # stop, it drops out at its next one and what it has already found
+        # is kept by its poll; the rest are in the cache by then.
+        self._plate_listing_stop = True
+        controller = self.project_controller
+        found: list = []
+
+        def work() -> None:
+            for image_set in awaiting:
+                try:
+                    found.append(controller.read_plate_listing(image_set))
+                except IMAGE_SOURCE_ERRORS:
+                    return
+
+        self._run_in_background(
+            f"Reading {counted(len(awaiting), 'plate')} from the RockMaker share…",
+            work,
+        )
+        # On this thread, like every write to what the controller keeps.
+        for plate in found:
+            controller.keep_plate_listing(plate)
+
     def _take_plate_listings(self) -> None:
         """Keep what the reader found, on this thread, and say the counts."""
         worker = self._plate_listing_worker

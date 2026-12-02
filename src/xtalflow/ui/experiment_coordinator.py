@@ -1538,6 +1538,10 @@ class ExperimentCoordinator:
     def _sync_editor_selection(self, editor: PlanEditorBase, crystals=None) -> None:
         """Take the experiment's reviewed positions as its selected wells."""
         if crystals is None:
+            # Every plate, because what comes of this is the plan and its
+            # worksheets - and off this thread, because the share is slow
+            # and the window is drawing. See read_the_projects_plates_now.
+            self.window.read_the_projects_plates_now()
             try:
                 summaries = self.window.project_controller.project_target_summaries()
             except IMAGE_SOURCE_ERRORS as error:

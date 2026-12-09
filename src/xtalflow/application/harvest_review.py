@@ -355,7 +355,7 @@ def read_harvest(
     rows = plan_harvest_records(
         sources.expected, report, records, sources.payloads
     )
-    if report.shared_addresses and not updates_match_plate:
+    if report.wells_on_several_plates and not updates_match_plate:
         # Said because the button going grey says nothing. This is the one
         # blocking reason the screen never showed: a conflict names its two
         # files and a stray names its records, while this reached somebody as
@@ -364,24 +364,28 @@ def read_harvest(
         # out why was to read this module.
         #
         # Only where it blocks. Where the server writes the record it looked
-        # up, an address on several plates is what a multi-plate experiment
-        # is - 79 of this one's 115 addresses, A05d on all four of its plates
-        # - and nothing is wrong with any of them. A line in the attention
-        # area that reports no problem and asks for no decision teaches the
-        # person reading it that the attention area can be ignored, which is
-        # the one thing it must never teach. The check still runs: it is
-        # driven by the report, not by this sentence.
-        shown = ", ".join(report.shared_addresses[:3])
-        if len(report.shared_addresses) > 3:
-            shown += f", and {len(report.shared_addresses) - 3} more"
+        # up, a well on several plates is what a multi-plate experiment is -
+        # 79 of this one's 115 wells, A05d on all four of its plates - and
+        # every one of those rows is a different address with a different
+        # crystal in it. A line in the attention area that reports no problem
+        # and asks for no decision teaches the person reading it that the
+        # attention area can be ignored, which is the one thing it must never
+        # teach. The check still runs: it is driven by the report, not by
+        # this sentence.
+        shown = ", ".join(report.wells_on_several_plates[:3])
+        if len(report.wells_on_several_plates) > 3:
+            shown += f", and {len(report.wells_on_several_plates) - 3} more"
+        many = len(report.wells_on_several_plates) != 1
         warnings.append(
-            f"{counted(len(report.shared_addresses), 'well address')} in this "
-            f"experiment on more than one plate ({shown}). Nothing will be "
-            f"recorded: MxLive finds a record by plate and well but applies "
-            f"the update without the plate, and it applies every column, so "
-            f"writing a harvest onto one of them overwrites every record "
-            f"sharing its address with a copy of it - the plate it is on and "
-            f"the fragment in it included."
+            f"{counted(len(report.wells_on_several_plates), 'well')} of this "
+            f"experiment {'are' if many else 'is'} on more than one of its "
+            f"plates ({shown}). Each "
+            f"of those rows is a different address holding a different "
+            f"crystal, and this site's MxLive cannot write one without the "
+            f"others: it finds a record by plate and well, then applies the "
+            f"update without the plate and with every column, so writing one "
+            f"overwrites the rest with a copy of it - the plate it is on and "
+            f"the fragment in it included. Nothing will be recorded."
         )
     strays = stray_records(sources.expected, records)
     if strays:

@@ -251,13 +251,13 @@ def test_one_well_address_on_two_plates_refuses_the_whole_recording() -> None:
     picked = _row("A01a", time="2026-11-17 09:12:05.0", puck="ISA-003", position="1")
     report = collect_harvest(expected, (("/shifter1/jjh/FragSC.csv", _file(picked)),))
 
-    assert report.shared_addresses == ("A01a is on 1070, 2070",)
+    assert report.wells_on_several_plates == ("A01a is on 1070, 2070",)
     assert not report.can_be_recorded
     # One plate each, and the same wells are fine.
     plain = collect_harvest(
         _expected(("A01a", "A02a")), (("/shifter1/jjh/FragSC.csv", _file(picked)),)
     )
-    assert plain.shared_addresses == () and plain.can_be_recorded
+    assert plain.wells_on_several_plates == () and plain.can_be_recorded
 
 
 def test_the_results_are_taken_from_whichever_file_the_operator_loaded() -> None:
@@ -680,7 +680,7 @@ def test_three_stations_each_harvesting_its_own_plates_are_one_answer() -> None:
     assert report.not_harvested == ()
     assert report.conflicts == ()
     assert report.unexpected == ()
-    assert report.shared_addresses == ()
+    assert report.wells_on_several_plates == ()
     assert report.notes == ()
     assert report.can_be_recorded
     # Each station's own plate, and the puck it put it in.

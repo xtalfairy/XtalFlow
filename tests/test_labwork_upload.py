@@ -220,6 +220,6 @@ def test_one_address_twice_in_a_payload_is_named_so_it_can_be_refused() -> None:
     )
 
     # Two plates sharing an address is not the problem here - one plate
-    # carrying the same address twice is.
+    # carrying the same well twice is.
     assert addresses_sent_twice(payloads) == ("2215 C02a",)
     assert addresses_sent_twice(payloads[:2]) == ()

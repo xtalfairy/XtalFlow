@@ -2488,7 +2488,7 @@ class ExperimentCoordinator:
                 refused.append(f"{experiment_id}: {error}")
                 continue
             sending.append(
-                (experiment_id, writes, bool(review.report.shared_addresses))
+                (experiment_id, writes, bool(review.report.wells_on_several_plates))
             )
         return sending, refused
 
@@ -2612,7 +2612,7 @@ class ExperimentCoordinator:
         experiment_id: str,
         payload: tuple[Mapping[str, Any], ...],
     ) -> tuple[tuple[Mapping[str, Any], ...], int] | str:
-        """Send one shared-address record, and read back what it reached.
+        """Send one record of a repeated well, and read back what it reached.
 
         Returns what is left to send and how many went in, or the sentence
         saying why nothing more will be sent.

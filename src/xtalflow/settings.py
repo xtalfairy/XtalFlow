@@ -160,22 +160,28 @@ class ApplicationSettings:
     mxlive_ca_bundle: Path | None = None
     mxlive_timeout_seconds: float = 10.0
     # Whether this site's MxLive applies a labwork update to the one record
-    # it looked up, rather than to every record of the experiment sharing the
-    # well address. False, the default, is the server as it was written: its
-    # lookup filters on plate_code and its update does not, so one harvest
-    # write overwrites the siblings on other plates, column for column. An
-    # experiment whose wells repeat across plates is refused outright while
-    # this is false, which is every plate of every multi-plate experiment,
-    # because every plate carries the same addresses.
+    # it looked up, rather than to every record of the experiment whose well
+    # has the same name. False, the default, is the server as it was written:
+    # its lookup filters on plate_code and its update does not, so it reads a
+    # whole address and writes by half of it, and one harvest overwrites the
+    # other plates' rows column for column. An experiment whose wells repeat
+    # across plates is refused outright while this is false, which is every
+    # multi-plate experiment, because every plate is numbered the same way.
+    #
+    # Those rows are not one address. Plate 2211 well A03d and plate 2212
+    # well A03d are two addresses holding two crystals, the way two streets
+    # each have a number 1; the server losing the street is the defect, and
+    # nothing is wrong with the data. So where this is true, a repeated well
+    # is not reported at all.
     #
     # A site sets it true only after proving its own server: write a harvest
-    # onto one plate of a throwaway experiment holding one address on two
+    # onto one plate of a throwaway experiment whose well name is on two
     # plates, and read the other back. BL-5C proved it on 2026-12-09 after
     # one line of remote/views.py was changed to filter(pk=labwork.pk).
     #
     # It is not taken on trust even then - see the first-write check in
     # application/harvest_review.py, which bounds what a stale "true" costs
-    # to one address instead of all of them.
+    # to one well instead of all of them.
     mxlive_updates_match_plate: bool = False
     mxlive_config_path: Path | None = None
     examples_directory: Path | None = None

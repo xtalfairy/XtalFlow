@@ -16,20 +16,27 @@ ca_bundle = "/etc/pki/tls/certs/ca-bundle.crt"
 # looked up. Leave it out unless you have proved otherwise on your own server.
 #
 # As the server was written, its lookup filters on plate_code and its update
-# does not, and the update applies every column. Every plate carries the same
-# well addresses - A01a to H12d - so in an experiment spanning several plates
-# the same address is on all of them, and writing a harvest onto one plate
-# overwrites the other plates' rows with a copy of it: their plate code, their
-# fragment, their soak well, all replaced. MxLive has no delete and nothing
-# validates the write, so it returns success and the damage is silent. While
-# this is false, XtalFlow refuses to record such an experiment at all, and the
-# harvest goes in through MxLive's own "Fishing Results" page instead, which
-# matches on plate and well and saves that one row.
+# does not, and the update applies every column: it reads a whole address and
+# writes by half of it. Every plate is numbered the same way - A01a to H12d -
+# so in an experiment spanning several plates the same well name is on all of
+# them, and writing a harvest onto one plate overwrites the other plates' rows
+# with a copy of it: their plate code, their fragment, their soak well, all
+# replaced. MxLive has no delete and nothing validates the write, so it
+# returns success and the damage is silent. While this is false, XtalFlow
+# refuses to record such an experiment at all, and the harvest goes in through
+# MxLive's own "Fishing Results" page instead, which matches on plate and well
+# and saves that one row.
+#
+# Note what the defect is not. Plate 2211 well A03d and plate 2212 well A03d
+# are two addresses holding two different crystals, the way two streets each
+# have a number 1. Nothing is wrong with an experiment whose wells repeat
+# across its plates - that is what a multi-plate experiment is - so where
+# this setting is true XtalFlow says nothing about them at all.
 #
 # BL-5C changed its server on 2026-12-09 - in remote/views.py, AddLabwork now
 # updates filter(pk=labwork.pk), the record its own lookup found, which is how
 # every other endpoint in that file writes - and proved it by writing a harvest
-# onto one plate of a throwaway experiment holding one address on two plates
+# onto one plate of a throwaway experiment whose well name was on two plates
 # and reading the other plate back unchanged.
 #
 # Setting it true is a statement about a deployment XtalFlow cannot see, and a

@@ -786,7 +786,7 @@ def test_an_unpicked_plate_with_nothing_beside_it_says_nothing_extra() -> None:
     assert review.warnings == ()
 
 
-def test_an_address_on_two_plates_says_why_it_is_stopping_everything() -> None:
+def test_a_well_on_two_plates_says_why_it_is_stopping_everything() -> None:
     """The one blocking reason that reached somebody as a grey button.
 
     A conflict names its two files and a stray names its records. This named
@@ -799,7 +799,9 @@ def test_an_address_on_two_plates_says_why_it_is_stopping_everything() -> None:
     rows = shifter_worksheet_groups(plan)[0][1]
     files = {"/s1/f.csv": _returned(rows)}
     store = _store(plan, paths=tuple(files))
-    # The same address on a second plate of the same experiment.
+    # The same well on a second plate of the same experiment - a second
+    # address, which is the point, and one the server used to confuse for
+    # the first.
     sources = prepare_harvest_review(
         EXPID, store, lambda _revision: plan, username="jjh"
     )
@@ -811,13 +813,17 @@ def test_an_address_on_two_plates_says_why_it_is_stopping_everything() -> None:
     review = read_harvest(sources, _read(files), lambda _expid: _records(plan))
 
     assert not review.can_record
-    assert any("on more than one plate" in note for note in review.warnings), (
+    assert any(
+        "1 well of this experiment is on more than one of its plates" in note
+        for note in review.warnings
+    ), review.warnings
+    assert any("on more than one of its plates" in note for note in review.warnings), (
         review.warnings
     )
     assert any(sources.expected[0][1] in note for note in review.warnings)
 
 
-def test_a_shared_address_is_recordable_where_the_server_matches_on_plate() -> None:
+def test_a_well_on_several_plates_is_recordable_where_the_server_agrees() -> None:
     """The block is the server's behaviour, so a fixed server takes it away.
 
     BL-5C changed one line of its own MxLive on 2026-12-09 - the update now
@@ -825,7 +831,7 @@ def test_a_shared_address_is_recordable_where_the_server_matches_on_plate() -> N
     writing a harvest onto one plate of a throwaway experiment holding one
     address on two plates, leaving the other plate's row untouched. Until
     then every multi-plate experiment was refused outright, because every
-    plate carries the same addresses.
+    plate carries the same wells.
 
     And nothing is said about them. Where the server writes the record it
     looked up, an address on several plates is what a multi-plate experiment
@@ -853,11 +859,11 @@ def test_a_shared_address_is_recordable_where_the_server_matches_on_plate() -> N
 
     assert not blocked.can_record
     assert allowed.can_record
-    assert any("on more than one plate" in note for note in blocked.warnings)
+    assert any("on more than one of its plates" in note for note in blocked.warnings)
     assert allowed.warnings == (), allowed.warnings
     # Still known, so the write that can reach a sibling is still checked:
     # the coordinator reads this and not the warnings.
-    assert allowed.report.shared_addresses
+    assert allowed.report.wells_on_several_plates
 
 
 def test_the_write_checked_first_is_one_that_can_reach_another_plate() -> None:

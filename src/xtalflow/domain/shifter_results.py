@@ -197,7 +197,7 @@ class HarvestReport:
     attempted: tuple[HarvestedCrystal, ...] = ()
     # One well address on two plates in the same experiment. MxLive's update
     # filter leaves the plate out, so writing one of them writes both.
-    shared_addresses: tuple[str, ...] = ()
+    wells_on_several_plates: tuple[str, ...] = ()
 
     @property
     def can_be_recorded(self) -> bool:
@@ -218,25 +218,26 @@ class HarvestReport:
         wells that were not picked, and picks that failed, are left out, and a
         later run finishes it.
 
-        A well address on two plates stops it for a reason that has nothing to
-        do with halves. The write destroys records that are not the well being
-        written: MxLive applies the update without the plate and with every
-        column, so the siblings become copies of ours. Sending the wells whose
-        address is unique would be safe on its own terms, and it is still not
-        done - see ``_addresses_on_more_than_one_plate`` for what it would
-        leave behind.
+        A well on two of the experiment's plates stops it for a reason that
+        has nothing to do with halves, and nothing to do with our data either:
+        the two are different addresses, and a server that wrote what it read
+        would write one of them. This one does not - it applies the update
+        without the plate and with every column, so the rows of the other
+        plates become copies of ours. Sending only the wells that appear once
+        would be safe on its own terms, and it is still not done - see
+        ``_wells_on_several_plates`` for what it would leave behind.
 
         ``updates_match_plate`` says this site's server updates the record it
-        looked up rather than every record sharing the address, which takes
-        that third reason away: the siblings are no longer reachable by the
-        write. It changes nothing else, and the addresses are still reported,
-        because which wells repeat is worth knowing whoever is writing them.
+        looked up, which takes that third reason away: the other plates' rows
+        are no longer reachable by the write. Where it is set, a repeated well
+        is not reported at all, because then it is what a multi-plate
+        experiment is and there is nothing for anybody to do about it.
         """
         return (
             bool(self.harvested)
             and not self.conflicts
             and not self.unexpected
-            and (updates_match_plate or not self.shared_addresses)
+            and (updates_match_plate or not self.wells_on_several_plates)
         )
 
 
@@ -446,25 +447,33 @@ def collect_harvest(
         tuple(dict.fromkeys(conflicts)),
         tuple(notes),
         tuple(row for row in attempted if row.key in wanted),
-        _addresses_on_more_than_one_plate(expected),
+        _wells_on_several_plates(expected),
     )
 
 
-def _addresses_on_more_than_one_plate(
+def _wells_on_several_plates(
     expected: tuple[tuple[str, str], ...],
 ) -> tuple[str, ...]:
-    """Well addresses this revision sent from more than one plate.
+    """Wells this revision sent from more than one of its plates.
 
-    Read on 2026-11-23 in the server's own code, ``remote/views.py``, class
-    ``AddLabwork`` - the view behind ``upload_labworks/<beamline>/`` - and not
-    inferred: it looks a record up by project, experiment, protein, well **and
-    plate**, then applies the update filtered by project, experiment, protein
-    and well, with the plate left out. It is a ``queryset.update(**details)``,
-    and ``details`` is every column of the record, so the rows it reaches do
-    not merely gain our harvest: they are overwritten column for column with
-    ours, ``plate_code``, ``soak_id`` and the fragment among them. Four
-    records sharing an address become four copies of one, and the other three
-    plates no longer say which crystal they held.
+    Not addresses: an address is a plate and a well together, so plate 2211
+    well A03d and plate 2212 well A03d are two addresses and not one, the way
+    two streets each have a number 1. FragSC-202612-EPHA3-01 sent 308 rows
+    over four plates, every one of them a different address, 115 different
+    wells among them and 79 of those on more than one plate. There is nothing
+    wrong with any of that, and this function is not about our data.
+
+    It is about one server. Read on 2026-11-23 in its own code,
+    ``remote/views.py``, class ``AddLabwork`` - the view behind
+    ``upload_labworks/<beamline>/`` - and not inferred: it looks a record up
+    by project, experiment, protein, well **and plate**, then applies the
+    update filtered by project, experiment, protein and well, with the plate
+    left out. It reads the whole address and then writes by half of it. It is
+    a ``queryset.update(**details)``, and ``details`` is every column of the
+    record, so the rows it reaches do not merely gain our harvest: they are
+    overwritten column for column with ours, ``plate_code``, ``soak_id`` and
+    the fragment among them. Four records of four plates become four copies of
+    one, and the other three no longer say which crystal they held.
 
     (The code was read from a 2026-10-17 install tarball on the beamline. That
     it is what the server is running has not been verified by anyone here.)

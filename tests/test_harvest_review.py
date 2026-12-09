@@ -12,6 +12,8 @@ import pytest
 
 from xtalflow.application.harvest_review import (
     HarvestReviewError,
+    first_write_check,
+    siblings_lost,
     prepare_harvest_review,
     read_harvest,
 )
@@ -143,12 +145,14 @@ def _list(files, modified=None):
     return list_folder
 
 
-def _review(plan, store, files, records, *, username: str = "jjh", modified=None):
+def _review(plan, store, files, records, *, username: str = "jjh", modified=None,
+            updates_match_plate: bool = False):
     sources = prepare_harvest_review(
         EXPID, store, lambda _revision: plan, username=username
     )
     return read_harvest(
-        sources, _read(files), lambda _expid: records, _list(files, modified)
+        sources, _read(files), lambda _expid: records, _list(files, modified),
+        updates_match_plate=updates_match_plate,
     )
 
 
@@ -810,3 +814,109 @@ def test_an_address_on_two_plates_says_why_it_is_stopping_everything() -> None:
         review.warnings
     )
     assert any(sources.expected[0][1] in note for note in review.warnings)
+
+
+def test_a_shared_address_is_recordable_where_the_server_matches_on_plate() -> None:
+    """The block is the server's behaviour, so a fixed server takes it away.
+
+    BL-5C changed one line of its own MxLive on 2026-12-09 - the update now
+    filters on the pk of the record the lookup found - and proved it by
+    writing a harvest onto one plate of a throwaway experiment holding one
+    address on two plates, leaving the other plate's row untouched. Until
+    then every multi-plate experiment was refused outright, because every
+    plate carries the same addresses.
+
+    The addresses are still reported. Which wells repeat is worth knowing to
+    whoever is about to write them, fixed server or not.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {"/s1/f.csv": _returned(rows)}
+    store = _store(plan, paths=tuple(files))
+    sources = prepare_harvest_review(
+        EXPID, store, lambda _revision: plan, username="jjh"
+    )
+    sources = replace(
+        sources, expected=sources.expected + (("2070", sources.expected[0][1]),)
+    )
+
+    blocked = read_harvest(sources, _read(files), lambda _e: _records(plan))
+    allowed = read_harvest(
+        sources, _read(files), lambda _e: _records(plan), updates_match_plate=True
+    )
+
+    assert not blocked.can_record
+    assert allowed.can_record
+    assert any("on more than one plate" in note for note in allowed.warnings)
+    assert any("the first write is checked" in note for note in allowed.warnings)
+    assert not any("Nothing will be recorded" in note for note in allowed.warnings)
+
+
+def test_the_write_checked_first_is_one_that_can_reach_another_plate() -> None:
+    """Chosen from MxLive's rows, because they decide what a write reaches."""
+    records = (
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2211", "plate_well": "A01a"}),
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2212", "plate_well": "A01a"}),
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2211", "plate_well": "B02a"}),
+    )
+    writes = (
+        {"plate_code": "2211", "plate_well": "B02a"},
+        {"plate_code": "2211", "plate_well": "A01a"},
+    )
+
+    check = first_write_check(writes, records)
+
+    assert check is not None
+    # Not the first write in the list: B02a is on one plate and can reach
+    # nothing, so writing it would prove nothing about the server.
+    assert check.record == {"plate_code": "2211", "plate_well": "A01a"}
+    assert check.sibling_plates == ("2212",)
+
+
+def test_nothing_is_checked_when_no_write_can_reach_another_plate() -> None:
+    """A single-plate experiment pays nothing for a check it does not need."""
+    records = (
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2211", "plate_well": "A01a"}),
+    )
+
+    assert first_write_check(
+        ({"plate_code": "2211", "plate_well": "A01a"},), records
+    ) is None
+
+
+def test_a_sibling_overwritten_by_our_write_reads_as_gone() -> None:
+    """It does not read as changed, which is what hides the damage.
+
+    The row keeps the address and takes our plate code, so the plate it used
+    to be on simply stops appearing. Counting rows would see three before and
+    three after and call it well.
+    """
+    check = first_write_check(
+        ({"plate_code": "2211", "plate_well": "A01a"},),
+        (
+            MxLiveLabwork.from_mapping({
+                "expri_id": EXPID, "plate_code": "2211", "plate_well": "A01a"}),
+            MxLiveLabwork.from_mapping({
+                "expri_id": EXPID, "plate_code": "2212", "plate_well": "A01a"}),
+        ),
+    )
+    assert check is not None
+    collapsed = (
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2211", "plate_well": "A01a"}),
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2211", "plate_well": "A01a"}),
+    )
+    survived = (
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2211", "plate_well": "A01a"}),
+        MxLiveLabwork.from_mapping({
+            "expri_id": EXPID, "plate_code": "2212", "plate_well": "A01a"}),
+    )
+
+    assert siblings_lost(check, collapsed) == ("2212",)
+    assert siblings_lost(check, survived) == ()

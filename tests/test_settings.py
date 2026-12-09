@@ -410,3 +410,55 @@ def test_a_share_can_have_only_one_mount_command() -> None:
     one = MountCommand("echo650", ("true",))
     with pytest.raises(ValueError, match="only one mount command"):
         replace(DEFAULT_SETTINGS, mount_commands=(one, one))
+
+
+def test_a_site_says_whether_its_mxlive_updates_the_record_it_found(
+    tmp_path: Path,
+) -> None:
+    """The claim is a site's to make, and it is off until one makes it.
+
+    The server's own update filter leaves out plate_code, so a harvest
+    written onto one plate overwrites the rows of every other plate sharing
+    that address. A site that has fixed its server says so here; a site that
+    has not says nothing and keeps the reading that cannot destroy records.
+    """
+    from xtalflow.infrastructure.instrument_config import load_updates_match_plate
+
+    config = tmp_path / "xtalflow.toml"
+    config.write_text(
+        '[mxlive]\nbase_url = "https://mxlive.example"\n'
+        'updates_match_plate = true\n',
+        encoding="utf-8",
+    )
+
+    assert load_updates_match_plate(config) is True
+
+
+def test_a_site_that_says_nothing_is_treated_as_the_server_unfixed(
+    tmp_path: Path,
+) -> None:
+    """Silence is the safe reading, not the convenient one."""
+    from xtalflow.infrastructure.instrument_config import load_updates_match_plate
+
+    config = tmp_path / "xtalflow.toml"
+    config.write_text('[mxlive]\nbase_url = "https://mxlive.example"\n', encoding="utf-8")
+
+    assert load_updates_match_plate(config) is False
+    assert load_updates_match_plate(tmp_path / "absent.toml") is False
+    assert load_updates_match_plate(None) is False
+
+
+def test_a_site_that_writes_something_other_than_a_flag_is_refused(
+    tmp_path: Path,
+) -> None:
+    """"yes" is not true, and guessing which it meant is how data is lost."""
+    from xtalflow.infrastructure.instrument_config import (
+        InstrumentConfigurationError,
+        load_updates_match_plate,
+    )
+
+    config = tmp_path / "xtalflow.toml"
+    config.write_text('[mxlive]\nupdates_match_plate = "yes"\n', encoding="utf-8")
+
+    with pytest.raises(InstrumentConfigurationError):
+        load_updates_match_plate(config)

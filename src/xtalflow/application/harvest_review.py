@@ -42,8 +42,11 @@ __all__ = [
     "HarvestReview",
     "HarvestReviewError",
     "HarvestSources",
+    "FirstWriteCheck",
+    "first_write_check",
     "prepare_harvest_review",
     "read_harvest",
+    "siblings_lost",
 ]
 
 
@@ -71,6 +74,9 @@ class HarvestReview:
     # Records MxLive holds under this experiment ID that the revision never
     # sent. Named rather than counted, because the first question is which.
     strays: tuple[str, ...] = ()
+    # Whether this site's server applies an update to the one record it looked
+    # up. See ApplicationSettings.mxlive_updates_match_plate.
+    updates_match_plate: bool = False
 
     @property
     def sendable(self) -> tuple[HarvestRow, ...]:
@@ -95,7 +101,7 @@ class HarvestReview:
         """
         return (
             bool(self.sendable)
-            and self.report.can_be_recorded
+            and self.report.can_be_recorded_given(self.updates_match_plate)
             and not self.strays
         )
 
@@ -205,6 +211,8 @@ def read_harvest(
     read_file: Callable[[str], str],
     labworks: Callable[[str], Sequence[MxLiveLabwork]],
     list_folder: Callable[[str], Sequence[tuple[str, float]]] = lambda _folder: (),
+    *,
+    updates_match_plate: bool = False,
 ) -> HarvestReview:
     """The files and MxLive, read off the interface thread.
 
@@ -330,12 +338,18 @@ def read_harvest(
             shown += f", and {len(report.shared_addresses) - 3} more"
         warnings.append(
             f"{counted(len(report.shared_addresses), 'well address')} in this "
-            f"experiment on more than one plate ({shown}). Nothing will be "
-            f"recorded: MxLive finds a record by plate and well but applies "
-            f"the update without the plate, and it applies every column, so "
-            f"writing a harvest onto one of them overwrites every record "
-            f"sharing its address with a copy of it - the plate it is on and "
-            f"the fragment in it included."
+            f"experiment on more than one plate ({shown}). "
+            + (
+                "This site's MxLive updates the one record it looked up, so "
+                "they can be recorded; the first write is checked against a "
+                "sibling before the rest are sent."
+                if updates_match_plate else
+                "Nothing will be recorded: MxLive finds a record by plate and "
+                "well but applies the update without the plate, and it applies "
+                "every column, so writing a harvest onto one of them "
+                "overwrites every record sharing its address with a copy of "
+                "it - the plate it is on and the fragment in it included."
+            )
         )
     strays = stray_records(sources.expected, records)
     if strays:
@@ -349,8 +363,70 @@ def read_harvest(
     return HarvestReview(
         sources.experiment_id, sources.revision_id, sources.account_username,
         rows, report, tuple(read_states), tuple(warnings) + report.notes,
-        strays,
+        strays, updates_match_plate,
     )
+
+
+@dataclass(frozen=True)
+class FirstWriteCheck:
+    """One record to send by itself, and what must still hold afterwards.
+
+    A site that has said its MxLive updates the one record it looked up has
+    said something about a server it does not control the deployment of. The
+    sentence can go stale without anybody touching XtalFlow - the fix is one
+    line of the server's own source, and an image rebuilt from an unpatched
+    tree puts the old behaviour back with nothing said anywhere.
+
+    So the claim is checked rather than believed, once, with a record that was
+    going to be written anyway: send one whose well address is on another
+    plate too, read the experiment back, and see whether the other plate still
+    has its row. If it does not, the server is the old one and the rest is not
+    sent - which costs one address instead of every address in the plate.
+    """
+
+    record: Mapping[str, Any]
+    plate_well: str
+    # The other plates holding this address, as MxLive had them a moment ago.
+    sibling_plates: tuple[str, ...]
+
+
+def first_write_check(
+    writes: Sequence[Mapping[str, Any]], records: Sequence[MxLiveLabwork]
+) -> FirstWriteCheck | None:
+    """The write to send alone, or None when no write can reach a sibling.
+
+    Taken from MxLive's own records rather than from the plan, because what a
+    write reaches is decided by the rows that are there, not by the ones we
+    meant to send.
+    """
+    plates: dict[str, set[str]] = {}
+    for record in records:
+        if record.plate_well and record.plate_code:
+            plates.setdefault(record.plate_well, set()).add(record.plate_code)
+    for write in writes:
+        well = str(write.get("plate_well") or "")
+        plate = str(write.get("plate_code") or "")
+        siblings = plates.get(well, set()) - {plate}
+        if well and plate and siblings:
+            return FirstWriteCheck(write, well, tuple(sorted(siblings)))
+    return None
+
+
+def siblings_lost(
+    check: FirstWriteCheck, records: Sequence[MxLiveLabwork]
+) -> tuple[str, ...]:
+    """Which of the sibling plates no longer hold that address.
+
+    A plate whose row was overwritten with ours is not reported as changed -
+    it is reported as gone, because the row now says it is our plate. That is
+    exactly what makes the damage invisible from any one well.
+    """
+    present = {
+        record.plate_code
+        for record in records
+        if record.plate_well == check.plate_well and record.plate_code
+    }
+    return tuple(plate for plate in check.sibling_plates if plate not in present)
 
 
 RESULTS_FOLDER = "results"

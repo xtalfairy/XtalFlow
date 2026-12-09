@@ -102,6 +102,7 @@ from xtalflow.infrastructure import (
 from xtalflow.infrastructure.instrument_config import (
     load_instrument_destinations,
     load_mount_commands,
+    load_updates_match_plate,
 )
 from xtalflow.infrastructure import operations_log
 from xtalflow.infrastructure.mounts import (
@@ -4301,7 +4302,9 @@ def settings_from_arguments(args: argparse.Namespace) -> ApplicationSettings:
     if configured is not None:
         settings = replace(settings, instruments=configured)
     settings = replace(
-        settings, mount_commands=load_mount_commands(args.mxlive_config)
+        settings,
+        mount_commands=load_mount_commands(args.mxlive_config),
+        mxlive_updates_match_plate=load_updates_match_plate(args.mxlive_config),
     )
     for instrument_id, directory in (
         (ECHO_650, args.echo_dir),

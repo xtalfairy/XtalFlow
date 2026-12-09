@@ -201,6 +201,14 @@ class HarvestReport:
 
     @property
     def can_be_recorded(self) -> bool:
+        """Whether anything may be sent to a server that matches on well alone.
+
+        The safe reading, and what every caller gets that has not said its
+        server is different. See ``can_be_recorded_given``.
+        """
+        return self.can_be_recorded_given(False)
+
+    def can_be_recorded_given(self, updates_match_plate: bool) -> bool:
         """Whether anything may be sent. Three things stop all of it, for two reasons.
 
         A conflict or an unexpected row stops it because what the files say
@@ -217,12 +225,18 @@ class HarvestReport:
         address is unique would be safe on its own terms, and it is still not
         done - see ``_addresses_on_more_than_one_plate`` for what it would
         leave behind.
+
+        ``updates_match_plate`` says this site's server updates the record it
+        looked up rather than every record sharing the address, which takes
+        that third reason away: the siblings are no longer reachable by the
+        write. It changes nothing else, and the addresses are still reported,
+        because which wells repeat is worth knowing whoever is writing them.
         """
         return (
             bool(self.harvested)
             and not self.conflicts
             and not self.unexpected
-            and not self.shared_addresses
+            and (updates_match_plate or not self.shared_addresses)
         )
 
 

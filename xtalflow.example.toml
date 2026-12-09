@@ -12,6 +12,35 @@ base_url = "https://mxlive.postech.ac.kr"
 beamline = "BL-5C"
 ca_bundle = "/etc/pki/tls/certs/ca-bundle.crt"
 
+# Whether this site's MxLive applies a labwork update to the one record it
+# looked up. Leave it out unless you have proved otherwise on your own server.
+#
+# As the server was written, its lookup filters on plate_code and its update
+# does not, and the update applies every column. Every plate carries the same
+# well addresses - A01a to H12d - so in an experiment spanning several plates
+# the same address is on all of them, and writing a harvest onto one plate
+# overwrites the other plates' rows with a copy of it: their plate code, their
+# fragment, their soak well, all replaced. MxLive has no delete and nothing
+# validates the write, so it returns success and the damage is silent. While
+# this is false, XtalFlow refuses to record such an experiment at all, and the
+# harvest goes in through MxLive's own "Fishing Results" page instead, which
+# matches on plate and well and saves that one row.
+#
+# BL-5C changed its server on 2026-12-09 - in remote/views.py, AddLabwork now
+# updates filter(pk=labwork.pk), the record its own lookup found, which is how
+# every other endpoint in that file writes - and proved it by writing a harvest
+# onto one plate of a throwaway experiment holding one address on two plates
+# and reading the other plate back unchanged.
+#
+# Setting it true is a statement about a deployment XtalFlow cannot see, and a
+# rebuilt image can take the fix away with nothing said. So it is not believed
+# on its own: the first record of a harvest whose address repeats is written
+# alone and read back, and the rest is sent only if the other plates still
+# hold their rows. A claim that has gone stale then costs one address instead
+# of every address of the plate.
+#
+#     updates_match_plate = true
+
 # The table name is the local OS username. The values identify the MxLive
 # account. Omit this table when all three usernames/IDs are identical.
 [mxlive.accounts.local_user]

@@ -159,6 +159,24 @@ class ApplicationSettings:
     mxlive_key_path: Path | None = None
     mxlive_ca_bundle: Path | None = None
     mxlive_timeout_seconds: float = 10.0
+    # Whether this site's MxLive applies a labwork update to the one record
+    # it looked up, rather than to every record of the experiment sharing the
+    # well address. False, the default, is the server as it was written: its
+    # lookup filters on plate_code and its update does not, so one harvest
+    # write overwrites the siblings on other plates, column for column. An
+    # experiment whose wells repeat across plates is refused outright while
+    # this is false, which is every plate of every multi-plate experiment,
+    # because every plate carries the same addresses.
+    #
+    # A site sets it true only after proving its own server: write a harvest
+    # onto one plate of a throwaway experiment holding one address on two
+    # plates, and read the other back. BL-5C proved it on 2026-12-09 after
+    # one line of remote/views.py was changed to filter(pk=labwork.pk).
+    #
+    # It is not taken on trust even then - see the first-write check in
+    # application/harvest_review.py, which bounds what a stale "true" costs
+    # to one address instead of all of them.
+    mxlive_updates_match_plate: bool = False
     mxlive_config_path: Path | None = None
     examples_directory: Path | None = None
     # What to run when someone asks for a share to be mounted, one command

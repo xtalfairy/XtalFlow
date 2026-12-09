@@ -78,6 +78,37 @@ def load_instrument_destinations(
     return tuple(destinations)
 
 
+def load_updates_match_plate(config_path: Path | None) -> bool:
+    """Whether this site's MxLive updates the one record it looked up.
+
+    ``[mxlive] updates_match_plate``. False when the file says nothing, which
+    is the server as it was written and the reading that cannot destroy
+    anybody's records: its lookup filters on ``plate_code`` and its update
+    does not, so a harvest written onto one plate overwrites the rows of
+    every other plate sharing that well address.
+
+    A site writes true only after proving its own server, because the claim
+    is about a deployment nothing here can see. BL-5C proved it on 2026-12-09
+    by writing a harvest onto one plate of a throwaway experiment holding one
+    address on two plates and reading the other plate back unchanged.
+
+    It is not believed on its own even then: the first record of a harvest
+    whose address repeats is written alone and read back before the rest
+    goes, so a claim that has gone stale costs one address rather than every
+    address of the plate.
+    """
+    document = _site_document(config_path)
+    mxlive = document.get("mxlive") if document is not None else None
+    if not isinstance(mxlive, dict):
+        return False
+    value = mxlive.get("updates_match_plate", False)
+    if not isinstance(value, bool):
+        raise InstrumentConfigurationError(
+            "mxlive.updates_match_plate must be true or false"
+        )
+    return value
+
+
 def load_mount_commands(config_path: Path | None) -> tuple[MountCommand, ...]:
     """The commands this site mounts its shares with, from ``[[mounts]]``.
 

@@ -84,7 +84,9 @@ from xtalflow.application.harvest_review import (
     ANOTHER_PART,
     HarvestReviewError,
     prepare_harvest_review,
+    first_write_check,
     read_harvest,
+    siblings_lost,
 )
 from xtalflow.domain.harvest_record import WRITTEN_BLIND, harvest_writes
 from xtalflow.domain.labwork import mxlive_soak_volume
@@ -102,6 +104,7 @@ from xtalflow.application.labwork_upload import (
 from xtalflow.application.beamline_history import past_experiments
 from xtalflow.domain.mxlive import (
     BeamlineProgress,
+    MxLiveLabwork,
     MxLiveReadError,
     beamline_progress,
 )
@@ -2456,7 +2459,7 @@ class ExperimentCoordinator:
     def _harvest_sending(
         self, editor: PlanEditorBase, revision: PlanRevision
     ) -> tuple[
-        list[tuple[str, tuple[Mapping[str, Any], ...]]], list[str]
+        list[tuple[str, tuple[Mapping[str, Any], ...], bool]], list[str]
     ]:
         """What every experiment ID of this plate would have sent, read now.
 
@@ -2466,7 +2469,7 @@ class ExperimentCoordinator:
         passed over, because somebody who expected the whole plate to go has
         to see that it will not.
         """
-        sending: list[tuple[str, tuple[Mapping[str, Any], ...]]] = []
+        sending: list[tuple[str, tuple[Mapping[str, Any], ...], bool]] = []
         refused: list[str] = []
         for experiment_id in self._uploaded_experiment_ids(editor, revision):
             read = self._harvest_read_of(editor, revision, experiment_id)
@@ -2484,7 +2487,9 @@ class ExperimentCoordinator:
                 # a fault in this program. Said rather than skipped.
                 refused.append(f"{experiment_id}: {error}")
                 continue
-            sending.append((experiment_id, writes))
+            sending.append(
+                (experiment_id, writes, bool(review.report.shared_addresses))
+            )
         return sending, refused
 
     def _harvest_send_agreed(
@@ -2502,11 +2507,11 @@ class ExperimentCoordinator:
         What is being left out is named too. Somebody who expected the whole
         plate to go must see that it did not before they agree, not after.
         """
-        total = sum(len(writes) for _, writes in sending)
+        total = sum(len(writes) for _, writes, _shared in sending)
         named = "\n".join(
             f"{experiment_id}: {counted(len(writes), 'crystal')} "
             f"into {_puck_names(writes)}"
-            for experiment_id, writes in sending
+            for experiment_id, writes, _shared in sending
         )
         left_out = ("\n\nNot being recorded:\n" + "\n".join(refused)) if refused else ""
         answer = QMessageBox.question(
@@ -2538,8 +2543,23 @@ class ExperimentCoordinator:
         """
         recorded = 0
         failure = ""
-        for experiment_id, writes in sending:
+        for experiment_id, writes, shared in sending:
             payload = tuple(writes)
+            if shared:
+                # This experiment can only have got here because the site said
+                # its MxLive updates the record it looked up. Checked once
+                # before the rest goes, against a sibling that is about to be
+                # reachable if the site is wrong.
+                proved = self._first_write_leaves_the_siblings(
+                    account, experiment_id, payload
+                )
+                if isinstance(proved, str):
+                    failure = f"{experiment_id}: {proved}"
+                    break
+                payload, written = proved
+                recorded += written
+                if not payload:
+                    continue
             outcome = self.window._run_in_background(
                 f"Recording {counted(len(payload), 'harvest')} for {experiment_id}…",
                 lambda payload=payload: send_labworks(
@@ -2585,6 +2605,83 @@ class ExperimentCoordinator:
             f"{counted(recorded, 'crystal')} now carry their harvest time and "
             "puck on MxLive.",
         )
+
+    def _first_write_leaves_the_siblings(
+        self,
+        account,
+        experiment_id: str,
+        payload: tuple[Mapping[str, Any], ...],
+    ) -> tuple[tuple[Mapping[str, Any], ...], int] | str:
+        """Send one shared-address record, and read back what it reached.
+
+        Returns what is left to send and how many went in, or the sentence
+        saying why nothing more will be sent.
+
+        The one record is one that was going to be written anyway, so a server
+        that matches on plate pays nothing for the check beyond two reads. A
+        server that does not is stopped after a single address instead of
+        every address of the plate - on FragSC-202612-EPHA3-01 that is the
+        difference between three records and a hundred and ninety-three.
+        """
+        reader = self._mxlive_reader()
+
+        def read() -> tuple[MxLiveLabwork, ...]:
+            return tuple(
+                item for item in reader.labworks(experiment_id)
+                if item.experiment_id == experiment_id
+            )
+
+        try:
+            before = self.window._run_in_background(
+                f"Reading {experiment_id} before writing…", read
+            )
+        except (MxLiveReadError, ValueError) as error:
+            return f"MxLive could not be read before writing ({error})"
+        check = first_write_check(payload, before)
+        if check is None:
+            # Nothing this write can reach, whatever the server does.
+            return payload, 0
+        outcome = self.window._run_in_background(
+            f"Recording one harvest of {experiment_id} and checking it…",
+            lambda: send_labworks(
+                lambda: LegacyMxLiveWriteClient(
+                    account.base_url, account.beamline, account.username,
+                    account.key_path, ca_bundle=account.ca_bundle,
+                    timeout_seconds=self.window.settings.mxlive_timeout_seconds,
+                ).upload_labworks((check.record,))
+            ),
+        )
+        if outcome.status != SUCCEEDED:
+            return outcome.error_message or "the first record could not be written"
+        try:
+            after = self.window._run_in_background(
+                f"Reading {experiment_id} back…", read
+            )
+        except (MxLiveReadError, ValueError) as error:
+            return (
+                f"one harvest was written and MxLive could not be read back "
+                f"({error}), so whether it reached the other plates is "
+                f"unknown; nothing further was sent"
+            )
+        lost = siblings_lost(check, after)
+        operations_log.event(
+            "harvest-plate-check",
+            experiment_id=experiment_id,
+            well=check.plate_well,
+            siblings=len(check.sibling_plates),
+            lost=len(lost),
+        )
+        if lost:
+            return (
+                f"writing {check.plate_well} on plate "
+                f"{check.record.get('plate_code')} also took "
+                f"{', '.join(lost)} - this server applies an update to every "
+                f"record sharing a well address, so mxlive_updates_match_plate "
+                f"is wrong for it. One address went; nothing else was sent"
+            )
+        return tuple(
+            write for write in payload if write is not check.record
+        ), 1
 
     def _revisions_holding_worksheets(
         self, editor: PlanEditorBase, revision: PlanRevision, experiment_id: str
@@ -2675,6 +2772,9 @@ class ExperimentCoordinator:
                         if item.experiment_id == expid
                     ),
                     _list_folder_entries,
+                    updates_match_plate=(
+                        self.window.settings.mxlive_updates_match_plate
+                    ),
                 ),
             )
             return sources, review

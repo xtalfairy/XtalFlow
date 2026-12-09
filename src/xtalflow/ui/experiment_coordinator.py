@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import os
 import re
 import threading
 import time
@@ -282,6 +283,35 @@ def _read_text_file(path: str) -> str:
     """
     with open(path, encoding="utf-8", errors="replace", newline="") as stream:
         return stream.read()
+
+
+def _list_folder_entries(folder: str) -> tuple[tuple[str, float], ...]:
+    """Each file of a folder with the time it was last written, or ( ).
+
+    Used to find a harvest a station left in a file of its own naming beside
+    the worksheet it was given. Only files, and never into a subfolder: the
+    one subfolder that has ever held an answer is asked for by name.
+
+    A folder that cannot be listed gives ( ) rather than raising. The reading
+    of the exported paths is the answer that matters, and it is already
+    reported well by well; a share that has gone will have said so on those
+    paths first, with the time and the reason, and saying it again here would
+    only cost a second ten-second wait on a dead soft mount.
+    """
+    try:
+        with os.scandir(folder) as entries:
+            found = []
+            for entry in entries:
+                try:
+                    if entry.is_file():
+                        found.append((entry.name, entry.stat().st_mtime))
+                except OSError:
+                    # One unreadable entry of a folder we could list. The
+                    # others are still worth having.
+                    continue
+            return tuple(found)
+    except OSError:
+        return ()
 
 
 def _harvest_rows(review) -> tuple[tuple[str, ...], ...]:
@@ -2644,6 +2674,7 @@ class ExperimentCoordinator:
                         item for item in reader.labworks(expid)
                         if item.experiment_id == expid
                     ),
+                    _list_folder_entries,
                 ),
             )
             return sources, review

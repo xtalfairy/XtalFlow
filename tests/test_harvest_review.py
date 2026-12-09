@@ -127,11 +127,29 @@ def _read(files):
     return read
 
 
-def _review(plan, store, files, records, *, username: str = "jjh"):
+def _list(files, modified=None):
+    """Lists a folder with the times given, as the real one does.
+
+    A file nobody gave a time is as old as our own worksheet, so a test says
+    which file was written after it and nothing is newer by accident.
+    """
+    times = modified or {}
+    def list_folder(folder: str) -> tuple[tuple[str, float], ...]:
+        return tuple(
+            (name, times.get(path, 1.0))
+            for path, name in ((path, path.rpartition("/")[2]) for path in files)
+            if path.rpartition("/")[0] == folder
+        )
+    return list_folder
+
+
+def _review(plan, store, files, records, *, username: str = "jjh", modified=None):
     sources = prepare_harvest_review(
         EXPID, store, lambda _revision: plan, username=username
     )
-    return read_harvest(sources, _read(files), lambda _expid: records)
+    return read_harvest(
+        sources, _read(files), lambda _expid: records, _list(files, modified)
+    )
 
 
 def test_a_returned_worksheet_is_read_and_each_crystal_placed() -> None:
@@ -596,9 +614,10 @@ def test_a_harvest_sitting_in_results_beside_an_untouched_file_is_not_silent() -
     shape and not the station: nothing here chose it, and nothing here can
     promise it will not come back.
 
-    Named and not read: two runs of one revision were measured that day and
-    they disagree well by well, so recording the one beside it could put a
-    crystal in a puck it was taken out of again.
+    It is read, because our own file holds no answer at all and this is the
+    only file written after it that holds one: there is no second reading of
+    any well for it to disagree with. Two answers, and neither is read - that
+    is the test below this one.
     """
     plan = _plan((0,))
     rows = shifter_worksheet_groups(plan)[0][1]
@@ -608,11 +627,146 @@ def test_a_harvest_sitting_in_results_beside_an_untouched_file_is_not_silent() -
     }
     store = _store(plan, paths=("/s1/f.csv",))
 
-    review = _review(plan, store, files, _records(plan))
+    review = _review(
+        plan, store, files, _records(plan), modified={"/s1/results/f.csv": 2.0}
+    )
 
-    assert dict(review.sources) == {"/s1/f.csv": "read"}
-    assert [row.outcome for row in review.rows] == [HarvestOutcome.NOT_PICKED]
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.WILL_RECORD]
+    assert dict(review.sources)["/s1/results/f.csv"] == (
+        "read: the harvest answering f.csv"
+    )
     assert any("/s1/results/f.csv" in note for note in review.warnings), review.warnings
+
+
+def test_a_harvest_in_a_file_we_did_not_name_is_still_read() -> None:
+    """The shape that lost 245 of 307 crystals on 2026-12-08.
+
+    Two of three SHIFTERs were worked from a worksheet downloaded out of
+    MxLive - which its own page names ``<account>-<experiment>-shifter.csv`` -
+    rather than from the one XtalFlow put on the share, and the harvest went
+    back into that file: 147 and 98 crystals, plates 2212 and 2211, pucks
+    ISA-012 to ISA-021 and ISA-001 to ISA-007. Our own file was never opened
+    by anybody. The third station was worked from ours, so 62 of the 307 were
+    read and the rest came back as not picked yet with no note of any kind -
+    the one looked-for path being ``results/`` plus our own name, and there
+    being no ``results`` folder on any of the three shares.
+
+    So a file is taken for an answer by what is in it, never by its name, and
+    never by who is assumed to have written it.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    ours = "/s1/fbdd/FragSC-202612-EPHA3-01.csv"
+    theirs = "/s1/fbdd/fbdd-FragSC-202612-EPHA3-01-shifter.csv"
+    files = {ours: _returned(rows, picked=False), theirs: _returned(rows)}
+    store = _store(plan, paths=(ours,))
+
+    review = _review(plan, store, files, _records(plan), modified={theirs: 2.0})
+
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.WILL_RECORD]
+    assert review.can_record
+    assert dict(review.sources)[theirs] == (
+        "read: the harvest answering FragSC-202612-EPHA3-01.csv"
+    )
+    assert any(theirs in note for note in review.warnings), review.warnings
+
+
+def test_two_answers_written_after_ours_are_both_left_alone() -> None:
+    """Which is the later run cannot be told, so neither may be recorded.
+
+    On 2026-11-23 two runs of one revision were measured, 15:37 and 16:50, and
+    they disagreed well by well: A03a went into a puck in the first and failed
+    in the second. Recording the earlier would put a crystal in a puck it was
+    taken out of again, and MxLive cannot be asked to take a record back.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {
+        "/s1/f.csv": _returned(rows, picked=False),
+        "/s1/first-run.csv": _returned(rows, puck="5C-0001"),
+        "/s1/second-run.csv": _returned(rows, puck="5C-0002"),
+    }
+    store = _store(plan, paths=("/s1/f.csv",))
+
+    review = _review(
+        plan, store, files, _records(plan),
+        modified={"/s1/first-run.csv": 2.0, "/s1/second-run.csv": 3.0},
+    )
+
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.NOT_PICKED]
+    assert not review.can_record
+    assert any("/s1/first-run.csv" in note for note in review.warnings), review.warnings
+    assert any("/s1/second-run.csv" in note for note in review.warnings)
+
+
+def test_an_answer_older_than_our_worksheet_is_named_and_not_read() -> None:
+    """It answers an earlier ask, so it is not this worksheet's harvest.
+
+    Said rather than passed over: a harvest sitting beside an empty worksheet
+    is the shape that costs a station's harvest in silence, whichever way the
+    two times fall.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {
+        "/s1/f.csv": _returned(rows, picked=False),
+        "/s1/last-week.csv": _returned(rows),
+    }
+    store = _store(plan, paths=("/s1/f.csv",))
+
+    review = _review(
+        plan, store, files, _records(plan),
+        modified={"/s1/f.csv": 5.0, "/s1/last-week.csv": 2.0},
+    )
+
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.NOT_PICKED]
+    assert any("/s1/last-week.csv" in note for note in review.warnings), review.warnings
+    assert any("earlier ask" in note for note in review.warnings)
+
+
+def test_a_station_that_answered_in_our_file_is_the_one_believed() -> None:
+    """Ours holds the answer the station was asked for, so ours is read.
+
+    The other file is named, because two answers for the same wells is worth
+    knowing about, but it cannot displace the one in the file we exported to.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {
+        "/s1/f.csv": _returned(rows, puck="5C-0009"),
+        "/s1/also.csv": _returned(rows, puck="5C-0002"),
+    }
+    store = _store(plan, paths=("/s1/f.csv",))
+
+    review = _review(
+        plan, store, files, _records(plan), modified={"/s1/also.csv": 9.0}
+    )
+
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.WILL_RECORD]
+    assert review.report.harvested[0].puck_name == "5C-0009"
+    assert dict(review.sources) == {"/s1/f.csv": "read"}
+    assert any("/s1/also.csv" in note for note in review.warnings), review.warnings
+
+
+def test_another_experiments_file_beside_ours_is_not_taken_for_an_answer() -> None:
+    """The wells decide, so a newer file of other wells is simply not ours."""
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    # The same shape with another plate in it, which is what a file of
+    # somebody else's experiment on this share looks like.
+    elsewhere = _returned(rows).replace("2069", "2070")
+    files = {
+        "/s1/f.csv": _returned(rows, picked=False),
+        "/s1/someone-else.csv": elsewhere,
+    }
+    store = _store(plan, paths=("/s1/f.csv",))
+
+    review = _review(
+        plan, store, files, _records(plan), modified={"/s1/someone-else.csv": 9.0}
+    )
+
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.NOT_PICKED]
+    assert review.warnings == ()
 
 
 def test_an_unpicked_plate_with_nothing_beside_it_says_nothing_extra() -> None:

@@ -31,6 +31,7 @@ from ..domain.shifter_results import (
     HarvestReport,
     collect_harvest,
     expected_wells,
+    file_holds_these_wells,
     file_is_one_of,
     read_shifter_results,
     wells_in_file,
@@ -203,11 +204,19 @@ def read_harvest(
     sources: HarvestSources,
     read_file: Callable[[str], str],
     labworks: Callable[[str], Sequence[MxLiveLabwork]],
+    list_folder: Callable[[str], Sequence[tuple[str, float]]] = lambda _folder: (),
 ) -> HarvestReview:
     """The files and MxLive, read off the interface thread.
 
     ``read_file`` raises for a file it cannot read, and that is reported
     rather than skipped: an unreadable file may be the one that disagrees.
+
+    ``list_folder`` gives each file of a folder as its name and the time it
+    was last written, and ( ) for a folder it cannot list. It is what finds a
+    harvest a station left in a file of its own naming instead of in the
+    worksheet we exported to. The default lists nothing, which is the reading
+    of the exported paths alone - every caller that wants a station's own
+    naming found has to pass one.
     """
     files: list[tuple[str, str]] = []
     read_states: list[tuple[str, str]] = []
@@ -235,14 +244,73 @@ def read_harvest(
             continue
         read_states.append((path, "read"))
         files.append((path, text))
-        beside = _returned_beside(path, sources.candidates, read_file)
-        if beside is not None:
+        ours = read_shifter_results(text)
+        newer, older = _answers_elsewhere(
+            path, wells_in_file(text), read_file, list_folder
+        )
+        if ours.harvested or ours.attempted:
+            # The station answered in our own file, so another file of the
+            # same wells is a second answer and not the only one. Named and
+            # not read: which of the two is the later run is not something
+            # this can say, and ours is the one the station was asked in.
+            for other, _text in newer + older:
+                warnings.append(
+                    f"{path} holds a harvest, and {other} holds another for "
+                    f"the same wells. Only {path} is read. Which of the two "
+                    f"is the later run cannot be told from here."
+                )
+            continue
+        if len(newer) == 1:
+            other, other_text = newer[0]
+            # Our worksheet is empty and exactly one file written after it
+            # holds a harvest for its wells. Read, because the alternative is
+            # a whole station's harvest reported as unpicked with nothing
+            # said - which is what happened to 245 of 307 crystals of
+            # FragSC-202612-EPHA3-01 on 2026-12-08, two stations having been
+            # worked from a worksheet downloaded out of MxLive rather than
+            # the one we exported, and having answered in that.
+            #
+            # Nothing is overridden by this: our own file holds no answer at
+            # all, so there is no second reading of any well to disagree
+            # with. The two conditions that make it safe are checked and not
+            # assumed - our file empty, and exactly one candidate.
+            # Named by the worksheet's own name and not its path: the two
+            # sit in one folder, so the path would be the same line twice.
+            read_states.append(
+                (other, f"read: the harvest answering {path.rpartition('/')[2]}")
+            )
+            files.append((other, other_text))
             warnings.append(
                 f"{path} is a worksheet of this revision with no harvest in "
-                f"it, and {beside} holds one for the same wells. The file "
-                f"XtalFlow reads is the one it exported to, so every well of "
-                f"it reads as not picked yet. Which of the two is the later "
-                f"run cannot be told from here."
+                f"it, and {other}, written after it, holds one for the same "
+                f"wells. That harvest is what is read for these crystals."
+            )
+            continue
+        if len(newer) > 1:
+            # Two files written after ours, both holding a harvest of its
+            # wells. One of them is the later run and nothing here can say
+            # which, so neither is read: a crystal can be put in a puck it
+            # was taken out of again, and MxLive cannot be asked to take a
+            # record back.
+            named = ", ".join(other for other, _text in newer)
+            warnings.append(
+                f"{path} has no harvest in it and more than one file written "
+                f"after it holds one for the same wells ({named}). None of "
+                f"them is read: which is the later run cannot be told from "
+                f"here, so every well of this worksheet reads as not picked "
+                f"yet until somebody says which file to believe."
+            )
+            continue
+        for other, _text in older:
+            # Older than our worksheet, so it answers an earlier ask and is
+            # not read - but it is said, because a harvest sitting beside an
+            # empty worksheet is the shape that costs a station's harvest in
+            # silence.
+            warnings.append(
+                f"{path} is a worksheet of this revision with no harvest in "
+                f"it, and {other} holds one for the same wells. It is not "
+                f"read: it was written before {path} was, so it answers an "
+                f"earlier ask than the one this worksheet is."
             )
 
     report = collect_harvest(sources.expected, tuple(files))
@@ -289,43 +357,78 @@ RESULTS_FOLDER = "results"
 """A subfolder one station once wrote its answer into instead of over our file."""
 
 
-def _returned_beside(path: str, candidates, read_file) -> str | None:
-    """A harvest in results/ beside a file of ours that has none, or None.
+def _answers_elsewhere(
+    path: str,
+    wells: tuple[tuple[str, str], ...],
+    read_file: Callable[[str], str],
+    list_folder: Callable[[str], Sequence[tuple[str, float]]],
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+    """Files holding a harvest for the same wells as the worksheet at ``path``.
 
-    One of this beamline's SHIFTERs wrote its answer into a results/ subfolder
-    rather than over our file on 2026-11-23, and the share still holds what it
-    left. It does not do that any more - the beamline has since confirmed that
-    it writes the harvest into our worksheet where we put it, and checked the
-    values there - so this finds nothing on a station working as it now works.
+    Returned in two groups: those written after our worksheet, which answer
+    the ask it is, and those written before, which answer an earlier one.
+    Only the first group may be read.
 
-    It stays for the shape that behaviour leaves behind, which is the one that
-    costs a harvest in silence: our own untouched worksheet at the path we
-    exported to, every time and puck of it empty, with the harvest sitting
-    unread beside it. Read as it stands, that is a plate nobody has picked
-    yet, said with no note of any kind. Nothing in this program chose when the
-    station writes where, so nothing in it can promise the shape will not come
-    back - and the cost of being wrong about that is a whole station's harvest
-    reported as unpicked.
+    Looked for in the folder we exported to and in its ``results`` subfolder.
+    Both shapes this beamline has produced land here, and neither is matched
+    by name:
 
-    The file beside it is named and not read. Two runs of one revision were
-    measured that day, 15:37 and 16:50, and they disagree well by well: A03a
-    went into a puck in the first and failed in the second. Recording the
-    earlier of those as this experiment's harvest would put a crystal in a
-    puck it was taken out of again, and MxLive cannot be asked to take a
-    record back. Which run is the later one is not something a path can say.
+    * On 2026-11-23 a station wrote its answer into ``results/`` under the
+      same name, leaving our worksheet untouched.
+    * On 2026-12-08 two of three stations were worked from a worksheet
+      downloaded out of MxLive instead of the one we put on the share - its
+      own page names that download ``<account>-<experiment>-shifter.csv``,
+      read from ``lims/views.py`` on 2026-12-09 - and the harvest went back
+      into it, beside our untouched file. 245 of 307 crystals read as not
+      picked yet, and nothing was said, because what was looked for then was
+      one fixed path, ``results/`` plus our own name. So the file holding the
+      answer need not have been written by the station at all, and its name
+      is nothing we chose or can rely on. A file is taken for an
+      answer by what is in it - exactly the wells of the worksheet at
+      ``path``, and a harvest in them - and never by what it is called. The
+      wells of this one worksheet and not of any of the revision's: a
+      condition test goes out as one file per harvest time, and the file for
+      another of those times sits in the same folder, holding a harvest, and
+      answers a different ask.
+
+    "Written after ours" is decided from the two files' own modification
+    times, which come from the one server that holds them both, so it needs
+    no clock of ours and no timezone. When our own file is not in the
+    listing there is nothing to compare against, and nothing is read on a
+    guess.
     """
-    folder, _, name = path.rpartition("/")
+    folder, _, _name = path.rpartition("/")
     if not folder:
-        return None
-    beside = f"{folder}/{RESULTS_FOLDER}/{name}"
-    try:
-        text = read_file(beside)
-    except OSError:
-        return None
-    if not file_is_one_of(candidates, text):
-        return None
-    found = read_shifter_results(text)
-    return beside if found.harvested or found.attempted else None
+        return (), ()
+    ours_modified: float | None = None
+    found: list[tuple[float, str]] = []
+    for place in (folder, f"{folder}/{RESULTS_FOLDER}"):
+        for entry, modified in list_folder(place):
+            full = f"{place}/{entry}"
+            if full == path:
+                ours_modified = modified
+                continue
+            found.append((modified, full))
+    if ours_modified is None:
+        return (), ()
+    newer: list[tuple[str, str]] = []
+    older: list[tuple[str, str]] = []
+    # Newest first, so the two that settle whether this is ambiguous are the
+    # two most recent and the rest of a long folder is never opened.
+    for modified, full in sorted(found, reverse=True):
+        if len(newer) > 1:
+            break
+        try:
+            text = read_file(full)
+        except OSError:
+            continue
+        if not file_holds_these_wells(wells, text):
+            continue
+        results = read_shifter_results(text)
+        if not (results.harvested or results.attempted):
+            continue
+        (newer if modified > ours_modified else older).append((full, text))
+    return tuple(newer), tuple(older)
 
 
 def _why_not_ours(text: str) -> str:

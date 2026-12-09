@@ -827,8 +827,13 @@ def test_a_shared_address_is_recordable_where_the_server_matches_on_plate() -> N
     then every multi-plate experiment was refused outright, because every
     plate carries the same addresses.
 
-    The addresses are still reported. Which wells repeat is worth knowing to
-    whoever is about to write them, fixed server or not.
+    And nothing is said about them. Where the server writes the record it
+    looked up, an address on several plates is what a multi-plate experiment
+    is - 79 of FragSC-202612-EPHA3-01's 115 addresses, A05d on all four of
+    its plates - so a line in the attention area would report no problem and
+    ask for no decision, every check, for ever. The report still carries
+    them, because the first-write check is driven by that and not by the
+    sentence.
     """
     plan = _plan((0,))
     rows = shifter_worksheet_groups(plan)[0][1]
@@ -848,9 +853,11 @@ def test_a_shared_address_is_recordable_where_the_server_matches_on_plate() -> N
 
     assert not blocked.can_record
     assert allowed.can_record
-    assert any("on more than one plate" in note for note in allowed.warnings)
-    assert any("the first write is checked" in note for note in allowed.warnings)
-    assert not any("Nothing will be recorded" in note for note in allowed.warnings)
+    assert any("on more than one plate" in note for note in blocked.warnings)
+    assert allowed.warnings == (), allowed.warnings
+    # Still known, so the write that can reach a sibling is still checked:
+    # the coordinator reads this and not the warnings.
+    assert allowed.report.shared_addresses
 
 
 def test_the_write_checked_first_is_one_that_can_reach_another_plate() -> None:

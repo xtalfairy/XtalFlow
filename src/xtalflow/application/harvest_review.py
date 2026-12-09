@@ -12,6 +12,7 @@ has the last word on what is already recorded.
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
@@ -236,7 +237,16 @@ def read_harvest(
             read_states.append((path, "cannot be read"))
             warnings.append(f"{path} cannot be read ({error.strerror or error}).")
             continue
-        if not file_is_one_of(sources.candidates, text):
+        try:
+            ours_by_wells = file_is_one_of(sources.candidates, text)
+        except (csv.Error, ValueError) as error:
+            # Named by the audit, so it is said rather than passed over: this
+            # is a path we exported to, and whatever is there now is not a
+            # file this program can read at all.
+            read_states.append((path, "not in a layout XtalFlow can read"))
+            warnings.append(f"{path} cannot be read as a worksheet ({error}).")
+            continue
+        if not ours_by_wells:
             if sources.plate_candidates and file_is_one_of(
                 sources.plate_candidates, text
             ):
@@ -261,7 +271,26 @@ def read_harvest(
             # same wells is a second answer and not the only one. Named and
             # not read: which of the two is the later run is not something
             # this can say, and ours is the one the station was asked in.
-            for other, _text in newer + older:
+            mine = (set(ours.harvested), set(ours.attempted))
+            for other, other_text in newer + older:
+                theirs = read_shifter_results(other_text)
+                if (set(theirs.harvested), set(theirs.attempted)) == mine:
+                    # Two files, one answer. Nothing has to be chosen between
+                    # them and nobody has to look: every crystal, puck and
+                    # location is the same in both. Said as what it is, so
+                    # that a file that was looked at is accounted for - this
+                    # beamline has such a pair in two of its three folders,
+                    # a worksheet downloaded out of MxLive and the copy of
+                    # it put under the name we export to, and a warning for
+                    # them would be two lines on every check for ever.
+                    read_states.append(
+                        (
+                            other,
+                            "the same harvest as "
+                            f"{path.rpartition('/')[2]}",
+                        )
+                    )
+                    continue
                 warnings.append(
                     f"{path} holds a harvest, and {other} holds another for "
                     f"the same wells. Only {path} is read. Which of the two "
@@ -433,6 +462,37 @@ RESULTS_FOLDER = "results"
 """A subfolder one station once wrote its answer into instead of over our file."""
 
 
+# What a folder beside a worksheet is read for, at most. The folders this
+# beamline exports into hold a working lifetime of worksheets - 101 files in
+# one of them, 89 in another - and reading every one of them over cifs to see
+# whether it answers today's plate is a cost paid on every harvest check, for
+# files that are years old. Newest first, so the cap cuts the oldest: a file
+# that answers our worksheet was written after it, and is at the top.
+MOST_FILES_LOOKED_AT = 20
+
+
+def _wells_if_it_parses(
+    wells: tuple[tuple[str, str], ...], text: str
+) -> bool | None:
+    """Whether this holds our wells, or None when it is not a readable file.
+
+    None for a file the CSV reader refuses outright, which an exported folder
+    has in it: every one of this beamline's three worksheet folders holds a
+    vim swap file (``.FragSC-202406-PLK1-01.csv.swp`` and two like it), left
+    where somebody opened a worksheet in an editor. Binary, so a stray newline
+    inside a field stops the reader - and this is a file nobody asked us to
+    read, found by looking around rather than named by the audit, so it is
+    passed over rather than reported. Reported, it would be three warnings on
+    every harvest check for ever; raised, it is what it was on 2026-12-09:
+    the whole harvest check of a finished plate, failing with a sentence about
+    newlines.
+    """
+    try:
+        return file_holds_these_wells(wells, text)
+    except (csv.Error, ValueError):
+        return None
+
+
 def _answers_elsewhere(
     path: str,
     wells: tuple[tuple[str, str], ...],
@@ -491,16 +551,21 @@ def _answers_elsewhere(
     older: list[tuple[str, str]] = []
     # Newest first, so the two that settle whether this is ambiguous are the
     # two most recent and the rest of a long folder is never opened.
+    looked_at = 0
     for modified, full in sorted(found, reverse=True):
-        if len(newer) > 1:
+        if len(newer) > 1 or looked_at >= MOST_FILES_LOOKED_AT:
             break
         try:
             text = read_file(full)
         except OSError:
             continue
-        if not file_holds_these_wells(wells, text):
+        looked_at += 1
+        if not _wells_if_it_parses(wells, text):
             continue
-        results = read_shifter_results(text)
+        try:
+            results = read_shifter_results(text)
+        except (csv.Error, ValueError):
+            continue
         if not (results.harvested or results.attempted):
             continue
         (newer if modified > ours_modified else older).append((full, text))

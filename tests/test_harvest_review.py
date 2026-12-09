@@ -11,6 +11,7 @@ from typing import Any, Sequence
 import pytest
 
 from xtalflow.application.harvest_review import (
+    MOST_FILES_LOOKED_AT,
     HarvestReviewError,
     first_write_check,
     siblings_lost,
@@ -920,3 +921,142 @@ def test_a_sibling_overwritten_by_our_write_reads_as_gone() -> None:
 
     assert siblings_lost(check, collapsed) == ("2212",)
     assert siblings_lost(check, survived) == ()
+
+
+# The first bytes of /smbmount/shifter2/fbdd/.FragSC-202207-GCN5-01_01_done.csv
+# .swp, as root left it on this beamline, and a bare carriage return in an
+# unquoted field - which is the byte the CSV reader refuses.
+_SWAP_FILE = "b0VIM 7.4\x00\x00\x00\x00\x10\x00anode7\x00ad\rfoo,bar\n"
+
+
+def test_a_file_the_reader_cannot_open_does_not_take_the_check_with_it() -> None:
+    """Every worksheet folder on this beamline has one, and it is binary.
+
+    A vim swap file - ``.FragSC-202406-PLK1-01.csv.swp`` and two like it -
+    sits beside the worksheets where somebody opened one in an editor. On
+    2026-12-09 looking around a folder for a harvest read one, and a finished
+    plate's whole harvest check failed with a sentence about newline
+    characters in unquoted fields.
+
+    Passed over rather than reported: nobody asked for it to be read, and a
+    warning about it would be on every check of every experiment for ever.
+    The real answer beside it is still found.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {
+        "/s1/f.csv": _returned(rows, picked=False),
+        "/s1/.f.csv.swp": _SWAP_FILE,
+        "/s1/answer.csv": _returned(rows),
+    }
+    store = _store(plan, paths=("/s1/f.csv",))
+
+    review = _review(
+        plan, store, files, _records(plan),
+        modified={"/s1/.f.csv.swp": 9.0, "/s1/answer.csv": 2.0},
+    )
+
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.WILL_RECORD]
+    assert dict(review.sources)["/s1/answer.csv"] == (
+        "read: the harvest answering f.csv"
+    )
+    assert not any(".swp" in note for note in review.warnings), review.warnings
+
+
+def test_a_worksheet_we_exported_that_cannot_be_read_is_said_not_raised() -> None:
+    """A path the audit named is different: somebody has to know about it.
+
+    It is the file we wrote to, so whatever is there now is this experiment's
+    business - and it still must not take the other stations' harvests with
+    it.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {"/s1/f.csv": _SWAP_FILE}
+    store = _store(plan, paths=tuple(files))
+
+    review = _review(plan, store, files, _records(plan))
+
+    assert dict(review.sources) == {
+        "/s1/f.csv": "not in a layout XtalFlow can read"
+    }
+    assert any("cannot be read as a worksheet" in note for note in review.warnings)
+
+
+def test_a_folder_of_old_worksheets_is_not_read_to_the_bottom() -> None:
+    """One of these folders holds 101 files, another 89, going back to 2022.
+
+    Reading every one of them over cifs is a cost paid on every harvest check
+    for files years older than the plate. Newest first, so what is cut is the
+    oldest, and a file that answers our worksheet was written after it.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {"/s1/f.csv": _returned(rows, picked=False)}
+    # Fifty older worksheets of somebody else's experiment, as a folder that
+    # has been exported into for four years looks.
+    for index in range(50):
+        files[f"/s1/old-{index:03d}.csv"] = _returned(rows).replace("2069", "2070")
+    opened: list[str] = []
+    read = _read(files)
+
+    def counting_read(path: str) -> str:
+        opened.append(path)
+        return read(path)
+
+    store = _store(plan, paths=("/s1/f.csv",))
+    sources = prepare_harvest_review(
+        EXPID, store, lambda _revision: plan, username="jjh"
+    )
+    read_harvest(
+        sources, counting_read, lambda _e: _records(plan), _list(files)
+    )
+
+    # The exported path itself, and no more than the cap beside it.
+    assert len(opened) <= 1 + MOST_FILES_LOOKED_AT, len(opened)
+
+
+def test_two_files_holding_one_answer_are_not_a_choice_to_make() -> None:
+    """Two of this beamline's three folders hold such a pair.
+
+    A worksheet downloaded out of MxLive and worked from, and the copy of it
+    put under the name XtalFlow exports to, so the harvest is in both files
+    with every crystal, puck and location the same. There is nothing to
+    choose between them, and a warning would be a line on every check for
+    ever.
+    """
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    answer = _returned(rows)
+    files = {"/s1/f.csv": answer, "/s1/fbdd-f-shifter.csv": answer}
+    store = _store(plan, paths=("/s1/f.csv",))
+
+    review = _review(
+        plan, store, files, _records(plan),
+        modified={"/s1/fbdd-f-shifter.csv": 9.0},
+    )
+
+    assert review.warnings == (), review.warnings
+    assert dict(review.sources)["/s1/fbdd-f-shifter.csv"] == (
+        "the same harvest as f.csv"
+    )
+    assert [row.outcome for row in review.rows] == [HarvestOutcome.WILL_RECORD]
+
+
+def test_a_second_file_that_disagrees_is_still_a_choice_to_make() -> None:
+    """The puck differs, so one of the two is the later run."""
+    plan = _plan((0,))
+    rows = shifter_worksheet_groups(plan)[0][1]
+    files = {
+        "/s1/f.csv": _returned(rows),
+        "/s1/other.csv": _returned(rows).replace("5C-0001", "5C-0009"),
+    }
+    store = _store(plan, paths=("/s1/f.csv",))
+
+    review = _review(
+        plan, store, files, _records(plan), modified={"/s1/other.csv": 9.0}
+    )
+
+    assert any(
+        "Which of the two is the later run" in note for note in review.warnings
+    ), review.warnings

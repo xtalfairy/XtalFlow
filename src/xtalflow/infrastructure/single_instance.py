@@ -19,7 +19,15 @@ process dies, however it dies. Two viewers were force-killed on this beamline
 in one week, and neither left anything behind that somebody has to know to
 delete.
 
-What this does not catch: the database is on a share, so one account could
+What this does not catch, and nothing on a filesystem can: if the lock file
+is deleted while a window holds it, the next window makes a new file and
+takes a lock of its own, and each believes it is alone. The holder's lock is
+on an inode no name leads to any more, and no stat can see that from
+outside. The only protection is to keep the file where nothing deletes it -
+which is why it is not in /dev/shm, where systemd can take a user's shared
+memory away at logout. See ``local_storage``.
+
+Nor does it catch: the database is on a share, so one account could
 open it from two machines, and a lock on one machine's disk cannot see the
 other. Everything here has run on anode7 - 467 log lines, one install - and
 step two of this work puts the database on local disk, where one machine is
@@ -32,10 +40,11 @@ import fcntl
 import hashlib
 import os
 import socket
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from xtalflow.infrastructure.local_storage import local_folder
 
 __all__ = ["AlreadyOpen", "SingleInstanceLock", "lock_folder"]
 
@@ -70,27 +79,8 @@ class AlreadyOpen:
 
 
 def lock_folder() -> Path:
-    """A local folder for this account's locks, made if it is not there.
-
-    ``/dev/shm`` first, where there is one: it is cleared by a reboot, so a
-    lock can never outlive the machine that took it, and it is on no share.
-    The system temporary folder otherwise - a Mac has no ``/dev/shm``.
-
-    Per account and 0700, because every account on this beamline runs its own
-    XtalFlow and one must not be able to hold another's lock or read where it
-    is running.
-    """
-    for base in (Path("/dev/shm"), Path(tempfile.gettempdir())):
-        if not base.is_dir():
-            continue
-        folder = base / f"xtalflow-{os.getuid()}"
-        try:
-            folder.mkdir(mode=0o700, exist_ok=True)
-        except OSError:
-            continue
-        if os.access(folder, os.W_OK):
-            return folder
-    raise OSError("no local folder to keep a lock in")
+    """Where this account's locks are kept - see ``local_storage``."""
+    return local_folder()
 
 
 class SingleInstanceLock:

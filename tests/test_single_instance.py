@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from xtalflow.infrastructure import local_storage
 from xtalflow.infrastructure.single_instance import (
     SingleInstanceLock,
     lock_folder,
@@ -123,3 +124,26 @@ def test_starting_a_second_viewer_on_one_database_stops_before_it_opens(
         assert not database.exists()
     finally:
         held.release()
+
+
+
+def test_the_lock_is_not_kept_where_a_logout_can_take_it(tmp_path: Path) -> None:
+    """Not /dev/shm, obvious though it looks for something short-lived.
+
+    systemd's RemoveIPC deletes a user's POSIX shared memory - which is what
+    files there are - when their last session ends, and this host leaves the
+    setting at a commented default that systemd 219 will not report. A lock
+    file taken away under a running window is the one failure this cannot
+    detect: the next window makes its own file and locks that, and both
+    believe they are alone.
+
+    Nothing here needs a reboot to clear it. The lock lives in the kernel,
+    on the open file rather than on its contents, so a lock file left behind
+    by a machine that is gone is held by nobody and the next window takes it
+    at once.
+    """
+    # Asserted on the policy and not only on the path: this machine has no
+    # /dev/shm, so a path test alone would pass here whatever the rule said.
+    assert "/dev/shm" not in local_storage.BASES
+    lock = SingleInstanceLock(tmp_path / "reviews.sqlite3")
+    assert Path("/dev/shm") not in lock.lock_path.parents

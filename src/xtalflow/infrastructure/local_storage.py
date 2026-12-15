@@ -1,0 +1,57 @@
+"""A folder on this machine's own disk, for files that must not be on a share.
+
+Every account's home here is ``dps005-data:/data`` over NFS, and a SQLite
+file is the wrong thing to keep on one: the advisory locks SQLite takes for
+every read and every write are unreliable over NFS - its own documentation
+lists network filesystems among the ways a database file is corrupted - and
+when this share stalls, which it has been doing since a storage reboot, an
+open or a lock waits for as long as the stall lasts.
+
+Not ``/dev/shm``, although it is the obvious place for something that should
+not outlive the machine. A file there can be taken away under a running
+program: systemd's ``RemoveIPC`` deletes a user's POSIX shared memory when
+their last session ends, and this host's ``logind.conf`` leaves it at a
+commented default that systemd 219 will not report. Nothing here needs a
+reboot to clear it - a lock lives in the kernel, attached to the open file
+and not to the file's contents, so a lock file left by a machine that is
+gone is held by nobody and the next window takes it at once - and a file
+that can vanish while it is in use is the one thing a lock must not be.
+
+Per account and 0700. Eleven accounts have folders on the shares here and
+four hold an XtalFlow database; one must not be able to read or hold
+another's files.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+__all__ = ["local_folder"]
+
+# /var/tmp before /tmp: systemd sweeps /tmp at 10 days and /var/tmp at 30, by
+# age, and a beamline can be quiet for a fortnight. Neither sweep loses
+# anything that is not also on the share, but the longer one is cheaper.
+BASES = ("/var/tmp", "/tmp")
+
+
+def local_folder() -> Path:
+    """This account's folder on local storage, made if it is not there.
+
+    Raises OSError when there is nowhere local to write, which the caller
+    decides what to do about: a lock that cannot be taken is not the same
+    kind of problem as a database that cannot be put anywhere.
+    """
+    for name in (*BASES, tempfile.gettempdir()):
+        base = Path(name)
+        if not base.is_dir():
+            continue
+        folder = base / f"xtalflow-{os.getuid()}"
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            continue
+        if os.access(folder, os.W_OK):
+            return folder
+    raise OSError("no folder on local storage this account can write to")

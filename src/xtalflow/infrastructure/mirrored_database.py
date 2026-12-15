@@ -25,6 +25,15 @@ A database that stopped mid-transaction leaves a journal beside it, and bytes
 alone would give back the half of a change that SQLite would have rolled
 away. That open happens once, at startup, when there is nothing else to do.
 
+What this cannot do: a working copy is on one machine's disk, so one
+account running XtalFlow on two machines keeps two databases and the share
+holds whichever wrote last. A copy on the share that is ahead of the local
+one is caught and not chosen silently, and two machines taking turns are
+not caught at all. Everything here has run on anode7 - 467 log lines, one
+install - and if that stops being true the first startup says so in the
+log, as ``database-copy-from-another-machine``. A beamline that really
+works from several machines wants a database server and not a copy.
+
 What is lost when a machine loses power: whatever changed in the last ten
 seconds and had not been copied yet. Nothing is lost when a process dies, or
 when the window is killed, because the working file is on disk and survives
@@ -171,7 +180,29 @@ class MirroredDatabase:
             self._serial = there.serial
             return self.working_path
         self._serial = max(here.serial, there.serial)
+        self._say_if_another_machine_has_been_here(there)
         return self.working_path
+
+    def _say_if_another_machine_has_been_here(self, there: MirrorState) -> None:
+        """Make the one thing this arrangement cannot do visible when it starts.
+
+        A working copy is on one machine's disk, so two machines running
+        XtalFlow for one account keep two databases and the share holds
+        whichever wrote last. The serial catches the case where the other
+        machine is ahead, and it does not catch two that take turns.
+
+        Everything has run on anode7 so far. If that stops being true this
+        is where it shows, from the first startup, in the log - rather than
+        in a week's work that turns out to be on the other machine.
+        """
+        here = socket.gethostname()
+        if there.host and there.host != here:
+            operations_log.problem(
+                "database-copy-from-another-machine",
+                home=self.home_path,
+                written_by=there.host,
+                this_machine=here,
+            )
 
     def _take_from_home(self, why: str) -> None:
         """Read the share's copy as a database and write it here.

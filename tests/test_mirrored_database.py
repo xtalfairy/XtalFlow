@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -256,3 +257,44 @@ def test_what_lands_on_the_share_is_one_self_contained_file(
         assert reading.execute("pragma journal_mode").fetchone()[0] == "delete"
     finally:
         reading.close()
+
+
+def test_a_copy_another_machine_wrote_is_called_out_at_startup(
+    tmp_path: Path,
+) -> None:
+    """The one thing this arrangement cannot do, said the moment it begins.
+
+    Two machines running one account keep two databases and the share holds
+    whichever wrote last. Not refused - nobody has decided yet whether
+    XtalFlow runs anywhere but anode7 - but not silent either.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    mirror.open()
+    mirror.snapshot()
+    mirror._put(
+        MirrorState(1, "anode6", "2026-12-15T10:00:00+00:00", 0, "")
+        .as_json()
+        .encode("utf-8"),
+        mirror.state_path,
+    )
+
+    # A handler of our own and not caplog: the operations log stops
+    # propagating to the root as soon as anything has configured it, and
+    # the suite calls main() many times.
+    said: list[str] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            said.append(record.getMessage())
+
+    logger = logging.getLogger("xtalflow.operations")
+    handler = Collect()
+    logger.addHandler(handler)
+    try:
+        _mirror(tmp_path).open()
+    finally:
+        logger.removeHandler(handler)
+
+    assert any("database-copy-from-another-machine" in line for line in said), said
+    assert any("anode6" in line for line in said), said

@@ -123,9 +123,17 @@ def isolated_user_config(tmp_path_factory, monkeypatch):
     log, and the suite calls main() many times, so a run wrote the
     developer's real ~/.local/state and left the log of a test run where
     somebody would later read it as the log of a real session.
+
+    XTALFLOW_LOCAL_DIR for the same reason one step further out: the working
+    database and the lock are on local disk now, so without this a run left
+    a file in /var/tmp for every database any test opened - 81 of them after
+    one afternoon - and two runs at once would take each other's locks.
     """
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+    monkeypatch.setenv(
+        "XTALFLOW_LOCAL_DIR", str(tmp_path_factory.mktemp("local"))
+    )
 
 
 @pytest.fixture(autouse=True)

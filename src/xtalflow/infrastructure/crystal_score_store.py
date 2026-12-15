@@ -265,5 +265,15 @@ class MemoryCrystalScoreStore:
 
 
 def crystal_score_database(review_database_path: Path, filename: str) -> Path:
-    """The score file's place: beside the review database, never inside it."""
+    """The score file's place: beside the review database, never inside it.
+
+    Beside the working copy, then, now that the review database is kept on
+    local disk - and so off the share, where a connection was being opened
+    and a lock taken for every call of a store that opens one per call.
+
+    No copy of it is kept on the share, and that is the point of the two
+    reasons above: everything here is derived, so the worst a lost file
+    costs is the thirty seconds of scoring that rebuilds it. Copying it
+    would be ten seconds of network for something nobody would miss.
+    """
     return Path(review_database_path).expanduser().parent / filename

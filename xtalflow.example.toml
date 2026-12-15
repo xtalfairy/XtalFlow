@@ -7,6 +7,19 @@
 # The file is optional: without it the instruments below and the local user
 # name are used. Store only key paths here; never store private-key contents.
 
+# XtalFlow keeps its database on this machine's own disk and copies it to the
+# home folder every ten seconds, because the homes here are NFS and SQLite on
+# NFS is the arrangement its own documentation warns about. The working copy
+# goes in /var/tmp/xtalflow-<uid>/ unless the environment names somewhere
+# else:
+#
+#     XTALFLOW_LOCAL_DIR=/some/local/folder
+#
+# Set that where /var/tmp is not local disk. The copy in the home folder keeps
+# the name it has always had, so an older XtalFlow still finds a database
+# there. Which file is open is in the operations log at startup, as
+# "database-working-copy".
+
 [mxlive]
 base_url = "https://mxlive.postech.ac.kr"
 beamline = "BL-5C"

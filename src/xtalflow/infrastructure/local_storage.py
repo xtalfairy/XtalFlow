@@ -35,14 +35,25 @@ __all__ = ["local_folder"]
 # anything that is not also on the share, but the longer one is cheaper.
 BASES = ("/var/tmp", "/tmp")
 
+# Where to put it instead, said outright. A site whose /var/tmp is not local,
+# or a test run that must leave nothing behind on the machine it ran on.
+FOLDER_VARIABLE = "XTALFLOW_LOCAL_DIR"
+
 
 def local_folder() -> Path:
     """This account's folder on local storage, made if it is not there.
+
+    ``XTALFLOW_LOCAL_DIR`` names it outright and nothing else is consulted.
 
     Raises OSError when there is nowhere local to write, which the caller
     decides what to do about: a lock that cannot be taken is not the same
     kind of problem as a database that cannot be put anywhere.
     """
+    named = os.environ.get(FOLDER_VARIABLE)
+    if named:
+        folder = Path(named).expanduser()
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return folder
     for name in (*BASES, tempfile.gettempdir()):
         base = Path(name)
         if not base.is_dir():

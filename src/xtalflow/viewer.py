@@ -104,6 +104,10 @@ from xtalflow.infrastructure.instrument_config import (
     load_mount_commands,
     load_updates_match_plate,
 )
+from xtalflow.infrastructure.mirrored_database import (
+    HomeCopyUnreadable,
+    MirroredDatabase,
+)
 from xtalflow.infrastructure.single_instance import SingleInstanceLock
 from xtalflow.infrastructure import operations_log
 from xtalflow.infrastructure.mounts import (
@@ -271,6 +275,8 @@ class ViewerWindow(QMainWindow):
         self.error_log_path: Path | None = None
         # Released when this window closes; held for the session otherwise.
         self.single_instance: SingleInstanceLock | None = None
+        # The share's copy of the database, kept up to date while this runs.
+        self.database_mirror: MirroredDatabase | None = None
         self._handling_unexpected_error = False
         self._target_summary_available = True
         self._plate_map_available = True
@@ -4019,6 +4025,10 @@ class ViewerWindow(QMainWindow):
         self._root_password = None
         if self.review_store is not None:
             self.review_store.close()
+        # After the store is closed, so that what goes to the share is the
+        # database as it finally stands and not as it was mid-sentence.
+        if self.database_mirror is not None:
+            self.database_mirror.close()
         # After the store and not before: while the database is open this
         # window is the one holding it, and the next one must keep being
         # told so.
@@ -4408,7 +4418,32 @@ def main(argv: list[str] | None = None) -> int:
         _say_on_screen(app, already.sentence())
         return 3
     try:
-        review_store = SQLiteReviewStore(database_path)
+        mirror = MirroredDatabase(database_path)
+        working_path = mirror.open()
+    except HomeCopyUnreadable as error:
+        # The copy on the share cannot be read and there is nothing here.
+        # Opening anyway would make an empty database and put it over the
+        # only copy left.
+        operations_log.problem(
+            "database-copy-unreadable", path=database_path, reason=str(error)
+        )
+        print(f"xtalflow-viewer: {error}", file=sys.stderr)
+        _say_on_screen(app, str(error))
+        return 4
+    except OSError as error:
+        # Nowhere local to put the working file. The share it is, which is
+        # what every version before this did.
+        operations_log.problem("database-stays-on-the-share", reason=str(error))
+        mirror, working_path = None, database_path
+    if mirror is not None:
+        # Where the database actually is, said once at startup: it is not
+        # where it used to be, and somebody reading this log a week from now
+        # needs to be able to find it.
+        operations_log.event(
+            "database-working-copy", working=working_path, home=database_path
+        )
+    try:
+        review_store = SQLiteReviewStore(working_path)
     except ReviewPersistenceError as error:
         operations_log.problem(
             "review-store-refused", path=database_path, reason=str(error)
@@ -4425,6 +4460,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     window.error_log_path = database_path.parent / "xtalflow-errors.log"
     window.single_instance = lock
+    window.database_mirror = mirror
+    if mirror is not None:
+        mirror.start()
     # PyQt5 aborts the application on an unhandled slot exception unless a
     # custom hook is installed.
     sys.excepthook = window.handle_unexpected_error

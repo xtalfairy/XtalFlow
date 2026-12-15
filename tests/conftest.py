@@ -93,6 +93,11 @@ def _no_worker_outlives_its_test():
         mirror = getattr(widget, "database_mirror", None)
         if mirror is not None:
             mirror.close(wait_seconds=2.0)
+            # And then waited for properly. close() is bounded on purpose
+            # because a window is shutting down; a test is not, and a copy
+            # still running writes into the folder pytest is about to take
+            # away.
+            assert mirror.quiet(timeout=10.0), "a copy outlived its test"
     for worker in workers:
         if worker is not None and worker.is_alive():
             # One image's detection is about a seventh of a second, and the

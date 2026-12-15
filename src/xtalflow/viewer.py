@@ -4040,12 +4040,16 @@ class ViewerWindow(QMainWindow):
             self.review_store.close()
         # After the store is closed, so that what goes to the share is the
         # database as it finally stands and not as it was mid-sentence.
+        copying_stopped = True
         if self.database_mirror is not None:
-            self.database_mirror.close()
+            copying_stopped = self.database_mirror.close()
         # After the store and not before: while the database is open this
         # window is the one holding it, and the next one must keep being
-        # told so.
-        if self.single_instance is not None:
+        # told so. And not at all while a copy is still in flight - the lock
+        # is what says this window owns the database, and a thread still
+        # writing to the share owns it too. The process ending lets the
+        # lock go a moment later, and takes that thread with it.
+        if self.single_instance is not None and copying_stopped:
             self.single_instance.release()
         super().closeEvent(event)
 

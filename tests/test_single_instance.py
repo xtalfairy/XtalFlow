@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import time
 from pathlib import Path
@@ -253,3 +254,85 @@ def test_the_lock_is_let_go_when_the_opening_fails(
 
     # Not 3, which is what "another window already has this database" is.
     assert main(arguments) == 4
+
+
+def test_the_lock_is_kept_while_a_copy_is_still_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock says this window owns the database. A thread still writing
+    to the share owns it too.
+
+    close() is bounded on purpose - a window is shutting down and somebody
+    is waiting - so it can return with a copy still going. Letting the lock
+    go then says the database is free while it is not. The process ending a
+    moment later lets it go, and takes the thread with it.
+    """
+    import threading
+
+    from xtalflow.infrastructure.mirrored_database import MirroredDatabase
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    share.parent.mkdir(parents=True)
+    connection = sqlite3.connect(share)
+    connection.execute("create table t(a text)")
+    connection.commit()
+    connection.close()
+
+    mirror = MirroredDatabase(share, folder=tmp_path / "local", every_seconds=0.05)
+    working = mirror.open()
+    sqlite3.connect(working).close()
+    Path(working).touch()
+    stuck = threading.Event()
+
+    def never_finishes(*args, **kwargs):  # type: ignore[no-untyped-def]
+        stuck.set()
+        time.sleep(30)
+
+    monkeypatch.setattr(mirror, "_write_out", never_finishes)
+    mirror.start()
+    assert stuck.wait(5), "the copy never started"
+
+    assert mirror.close(wait_seconds=0.5) is False
+
+
+def test_the_window_does_not_let_the_lock_go_with_a_copy_still_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The decision is in closeEvent, so main() is what exercises it.
+
+    A window closing while a copy is still writing to the share has not
+    finished owning the database, and the lock is what says so. Letting it
+    go there tells the next window the database is free while the old one
+    is still writing to it. The process ending lets it go a moment later,
+    and takes that thread with it.
+    """
+    from xtalflow.infrastructure.mirrored_database import MirroredDatabase
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    share.parent.mkdir(parents=True)
+    connection = sqlite3.connect(share)
+    connection.execute("create table t(a text)")
+    connection.commit()
+    connection.close()
+
+    monkeypatch.setattr(MirroredDatabase, "close", lambda self, **_: False)
+    let_go: list[bool] = []
+    monkeypatch.setattr(
+        SingleInstanceLock, "release", lambda self: let_go.append(True)
+    )
+
+    assert main(
+        [
+            "--root",
+            str(tmp_path),
+            "--allow-local-image-root",
+            "--plate",
+            "1070",
+            "--plate-format",
+            SWISSCI_MIDI_3_LENS.id,
+            "--review-db",
+            str(share),
+        ]
+    ) == 2
+
+    assert let_go == [], "the lock was let go while a copy was still running"

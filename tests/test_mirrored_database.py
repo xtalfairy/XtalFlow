@@ -933,3 +933,61 @@ def test_a_share_copy_that_went_away_is_not_made_again_empty(
     with pytest.raises(HomeCopyUnreadable):
         mirror.open()
     assert not mirror.home_path.exists(), "an empty database was put on the share"
+
+
+def test_a_share_with_no_note_beside_it_does_not_end_the_startup(
+    tmp_path: Path,
+) -> None:
+    """A silent share is a share making no claim, which is a fair reading.
+
+    A silent working file is not, and the two were being told apart by
+    guards spread over four branches. One was missed: the conflict branch
+    moved the working file aside and then read a serial off nothing, which
+    ends an icon launch with no window and no message, and leaves no
+    working file behind either.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "work this machine has")
+    assert mirror.snapshot(verify=True)
+    _database(mirror.home_path, "replaced on the share")
+    mirror.state_path.unlink()
+
+    again = _mirror(tmp_path)
+    opened = again.open()
+
+    assert "replaced on the share" in _rows(opened)
+    assert again.working_path.exists(), "left with no working file at all"
+    kept = list(again.working_path.parent.glob("*.superseded-*"))
+    assert kept and "work this machine has" in _rows(kept[0])
+
+
+def test_the_note_records_the_database_that_was_actually_taken(
+    tmp_path: Path,
+) -> None:
+    """And not what the share's own note claims is sitting there.
+
+    A share replaced without its note being updated leaves a stale digest.
+    Copying that into the local note makes the next start read two
+    identical databases as a conflict and set one aside for nothing.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    mirror.open()
+    assert mirror.snapshot(verify=True)
+    # The share moves on; its note is left saying what used to be there.
+    _database(mirror.home_path, "replaced without touching the note")
+    mirror.working_path.unlink()
+    mirror.local_state_path.unlink()
+
+    again = _mirror(tmp_path)
+    again.open()
+
+    here = MirrorState.read(again.local_state_path)
+    assert here is not None
+    assert here.digest == _digest(again.home_path)
+    # Which is the point: nothing is set aside on the next start.
+    third = _mirror(tmp_path)
+    third.open()
+    assert not list(third.working_path.parent.glob("*.superseded-*"))

@@ -56,7 +56,6 @@ import hashlib
 import itertools
 import json
 import os
-import re
 import shutil
 import socket
 import sqlite3
@@ -151,7 +150,10 @@ class MirrorState:
         ) + "\n"
 
 
-_HOST = re.sub(r"[^A-Za-z0-9]", "", socket.gethostname()) or "host"
+# Hashed rather than stripped of punctuation: node-1 and node1 reduce to
+# the same token that way, and the whole point of putting the host in the
+# name is that one machine must not sweep another's copy in flight.
+_HOST = hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:8]
 
 
 def _digest_of(path: Path) -> str:
@@ -189,6 +191,7 @@ class MirroredDatabase:
         self._copied_from: tuple[float, int] | None = None
         self._said_it_vanished = False
         self._copy_is_failing = False
+        self._last: threading.Thread | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         # close() starts a second copy when the ticker is still stuck on the
@@ -210,21 +213,28 @@ class MirroredDatabase:
     def open(self) -> Path:
         """Decide which copy is the real one and return the path to open."""
         self._sweep_leftovers()
-        here, there = MirrorState.read(self.local_state_path), MirrorState.read(
-            self.state_path
-        )
+        here = MirrorState.read(self.local_state_path)
+        # Normalised here, once. A silent share means no claim to be ahead,
+        # and zero is the right reading of that: the copy there may predate
+        # all of this, or have been put back by hand. A silent local note
+        # has no such reading, so that one stays None and is refused below.
+        # The guards this replaces were spread over four branches and one
+        # of them was missed, which crashed startup after the working file
+        # had already been moved aside.
+        there = MirrorState.read(self.state_path) or MirrorState()
         if not self.working_path.exists():
             if self._home_copy_is_there():
                 self._take_from_home("the working copy was not here")
-            self._serial = there.serial if there is not None else 0
+            self._serial = there.serial
             # Written now and not after the first copy ten seconds later. A
             # working file with no note beside it cannot be compared with
             # anything, and a kill inside those ten seconds used to leave
             # exactly that.
-            self._write_state(
-                self._serial,
-                there.digest if there is not None else self._digest_of_home(),
-            )
+            # The digest of the file actually taken, not what the share's
+            # note claims is there. A note left behind by a share that was
+            # replaced without it says the wrong thing, and the next start
+            # reads two identical databases as a conflict.
+            self._write_state(self._serial, self._digest_of_home())
             return self.working_path
         if here is None:
             # A working file is here and nothing says what it is. Guessing
@@ -239,7 +249,7 @@ class MirroredDatabase:
                 f"Nothing has been changed. Somebody has to look at the two "
                 f"files and keep one."
             )
-        if there is not None and there.serial > here.serial:
+        if there.serial > here.serial:
             # The share has a copy nobody here made: another machine wrote
             # it, or this working file was put back by hand. Not chosen
             # silently either way - the loser of that choice is somebody's
@@ -290,9 +300,8 @@ class MirroredDatabase:
             self._take_from_home("the copy on the share had changed under it")
             self._serial = there.serial
             return self.working_path
-        self._serial = max(here.serial, there.serial if there is not None else 0)
-        if there is not None:
-            self._say_if_another_machine_has_been_here(there)
+        self._serial = max(here.serial, there.serial)
+        self._say_if_another_machine_has_been_here(there)
         return self.working_path
 
     def _digest_of_home(self) -> str:
@@ -505,6 +514,22 @@ class MirroredDatabase:
             waiting, self._to_tell = self._to_tell, []
         return waiting
 
+    def quiet(self, timeout: float) -> bool:
+        """Wait for the copying threads to actually finish. For tests.
+
+        close() is deliberately bounded because a window is shutting down
+        and somebody is waiting for it. A test is not, and a thread still
+        writing into a folder pytest is about to delete is a different
+        test's failure.
+        """
+        for thread in (self._thread, self._last):
+            if thread is not None:
+                thread.join(timeout=timeout)
+        return not any(
+            thread is not None and thread.is_alive()
+            for thread in (self._thread, self._last)
+        )
+
     def keep_young(self) -> None:
         """Move the working file's timestamps forward, so nothing sweeps it.
 
@@ -681,7 +706,7 @@ class MirroredDatabase:
                     "database-copy-failed", home=self.home_path, reason=str(error)
                 )
 
-    def close(self, *, wait_seconds: float = 5.0) -> None:
+    def close(self, *, wait_seconds: float = 5.0) -> bool:
         """Stop copying, and put the last state of the database on the share.
 
         Bounded, and ``wait_seconds`` is the whole of it rather than each
@@ -689,6 +714,11 @@ class MirroredDatabase:
         window is closing. Nothing is lost by giving up - the working file
         is on local disk and is still the real one - so this says so and
         lets go.
+
+        Returns whether the copying had actually stopped. False means a
+        thread is still in there somewhere, and the caller must not let go
+        of the lock that says this window owns the database: the process
+        ending does that, and by then the thread is gone with it.
         """
         started = time.monotonic()
         self._stop.set()
@@ -714,9 +744,12 @@ class MirroredDatabase:
         # What is left of the five seconds, not another five. The window is
         # shutting down on this thread and the person is waiting for it.
         left = max(0.0, wait_seconds - (time.monotonic() - started))
+        self._last = closing
         if not finished.wait(left):
             operations_log.problem(
                 "database-copy-unfinished",
                 home=self.home_path,
                 working=self.working_path,
             )
+            return False
+        return True

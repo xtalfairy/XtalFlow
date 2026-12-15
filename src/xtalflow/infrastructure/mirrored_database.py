@@ -20,10 +20,13 @@ no lock is ever taken there. A rename is not a lock, and the share answers
 it or it is retried later.
 
 One exception, and it is the only one: when the local file is missing, the
-copy on the share has to be read as a database rather than copied as bytes.
-A database that stopped mid-transaction leaves a journal beside it, and bytes
-alone would give back the half of a change that SQLite would have rolled
-away. That open happens once, at startup, when there is nothing else to do.
+copy on the share is read as a database rather than copied as bytes, and
+for writing. A database that stopped mid-transaction leaves a journal
+beside it; bytes alone would give back the half of a change SQLite would
+have rolled away, and a read-only open cannot roll it back at all on the
+SQLite this beamline has - it refuses, and the window never opens. Opening
+for writing lets the rollback happen. That is once, at startup, before
+there is a window to stall.
 
 What this cannot do: a working copy is on one machine's disk, so one
 account running XtalFlow on two machines keeps two databases and the share
@@ -34,6 +37,13 @@ install - and if that stops being true the first startup says so in the
 log, as ``database-copy-from-another-machine``. A beamline that really
 works from several machines wants a database server and not a copy.
 
+Which copy is the real one is decided by two things and not one: the serial
+in each sidecar, which counts this working file's own copies, and the
+digest of what we last put on the share. The serial alone cannot see a
+share copy that something else wrote - an older build after a rollback, a
+backup restored by hand, or XtalFlow's own fallback for when there is
+nowhere local to work. All three carried the same serial and lost silently.
+
 What is lost when a machine loses power: whatever changed in the last ten
 seconds and had not been copied yet. Nothing is lost when a process dies, or
 when the window is killed, because the working file is on disk and survives
@@ -43,6 +53,7 @@ both. That is why this is on /var/tmp and not in memory.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -52,6 +63,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from xtalflow.infrastructure import operations_log
 from xtalflow.infrastructure.local_storage import local_folder
@@ -84,17 +96,21 @@ class MirrorState:
     def read(cls, path: Path) -> MirrorState:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(payload, dict):
+                return cls()
+            return cls(
+                int(payload.get("serial", 0) or 0),
+                str(payload.get("host", "")),
+                str(payload.get("written_at", "")),
+                int(payload.get("size", 0) or 0),
+                str(payload.get("digest", "")),
+            )
+        except (OSError, ValueError, TypeError, OverflowError):
+            # Including the int() calls, which were outside this and turned
+            # {"serial": "abc"} into a startup that died with nothing on
+            # screen - the program is launched from an icon, so there is no
+            # terminal for a traceback to land in.
             return cls()
-        if not isinstance(payload, dict):
-            return cls()
-        return cls(
-            int(payload.get("serial", 0) or 0),
-            str(payload.get("host", "")),
-            str(payload.get("written_at", "")),
-            int(payload.get("size", 0) or 0),
-            str(payload.get("digest", "")),
-        )
 
     def as_json(self) -> str:
         return json.dumps(
@@ -145,6 +161,13 @@ class MirroredDatabase:
         self._said_it_vanished = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # close() starts a second copy when the ticker is still stuck on the
+        # share, which is exactly what a stall produces. Both wrote the same
+        # names, read each other's half-written files and deleted them in
+        # their own finally - and whichever renamed first left the other
+        # writing into the live copy on the share.
+        self._copying = threading.Lock()
+        self._temporaries = itertools.count()
 
     # ---- opening -------------------------------------------------------
 
@@ -155,7 +178,7 @@ class MirroredDatabase:
             self.state_path
         )
         if not self.working_path.exists():
-            if self.home_path.exists():
+            if self._home_copy_is_there():
                 self._take_from_home("the working copy was not here")
             self._serial = there.serial
             return self.working_path
@@ -164,11 +187,7 @@ class MirroredDatabase:
             # it, or this working file was put back by hand. Not chosen
             # silently either way - the loser of that choice is somebody's
             # afternoon.
-            kept = self.working_path.with_name(
-                self.working_path.name
-                + f".superseded-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
-            )
-            self.working_path.replace(kept)
+            kept = self._set_aside()
             operations_log.problem(
                 "database-copy-is-ahead",
                 home=self.home_path,
@@ -180,9 +199,96 @@ class MirroredDatabase:
             self._take_from_home("the copy on the share was ahead of it")
             self._serial = there.serial
             return self.working_path
+        if self.working_path.exists() and self._home_is_not_what_we_left(here):
+            # Serial numbers only count the copies this working file made.
+            # They say nothing about a share copy that something else
+            # wrote, and that copy then loses silently: the working file
+            # is opened, and the first copy ten seconds later puts it over
+            # the newer one. Three things write the share that way - the
+            # fallback in main() when there is nowhere local, an older
+            # build after a rollback, and a backup restored by hand - and
+            # all three are afternoons.
+            kept = self._set_aside()
+            operations_log.problem(
+                "database-on-share-was-written-by-something-else",
+                home=self.home_path,
+                home_serial=there.serial,
+                working_serial=here.serial,
+                kept=kept,
+            )
+            self._take_from_home("the copy on the share had changed under it")
+            self._serial = there.serial
+            return self.working_path
         self._serial = max(here.serial, there.serial)
         self._say_if_another_machine_has_been_here(there)
         return self.working_path
+
+    def _home_copy_is_there(self) -> bool:
+        """Whether the share holds a copy - and not whether we could look.
+
+        Path.exists() answers False to every error, so a stale handle or a
+        share that has gone away reads as "there is no database here". The
+        next step after that answer is to open a new empty one, and the
+        copy ten seconds later puts it over the real thing.
+        """
+        try:
+            self.home_path.stat()
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise HomeCopyUnreadable(
+                f"{self.home_path} cannot be looked at ({error}), so whether "
+                f"a database is there is unknown. Nothing has been changed. "
+                f"Starting now would make an empty one and could put it over "
+                f"the only copy left."
+            ) from error
+        return True
+
+    def _set_aside(self) -> Path:
+        """Move the working file out of the way, under a name that keeps it.
+
+        Renamed here first, because that is instant and cannot half-happen,
+        and then copied to the share. Local disk alone is not where the
+        losing copy of somebody's afternoon belongs: what clears /var/tmp
+        reaches it in thirty days, and a reinstalled machine sooner. If the
+        share cannot take it the local one stays and the log says where.
+        """
+        stamp = f".superseded-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+        kept = self.working_path.with_name(self.working_path.name + stamp)
+        self.working_path.replace(kept)
+        on_the_share = self.home_path.with_name(self.home_path.name + stamp)
+        try:
+            self._write_out(kept, self._temporary(on_the_share), on_the_share)
+        except OSError as error:
+            operations_log.problem(
+                "superseded-database-stayed-on-local-disk",
+                kept=kept,
+                reason=str(error),
+            )
+            return kept
+        return on_the_share
+
+    def _home_is_not_what_we_left(self, here: MirrorState) -> bool:
+        """Whether the share holds something other than our last copy.
+
+        The digest was being written into both sidecars and read by
+        nobody. Read, it answers the one question the serial cannot: is
+        this the file we put there?
+        """
+        if not here.digest:
+            return False  # Nothing of ours has gone to the share yet.
+        try:
+            return _digest_of(self.home_path) != here.digest
+        except FileNotFoundError:
+            return False  # Gone is a different problem, handled above.
+        except OSError as error:
+            # Cannot tell. Which must not become "fine to write over".
+            raise HomeCopyUnreadable(
+                f"{self.home_path} cannot be read ({error}), so whether it "
+                f"still holds what XtalFlow last put there is unknown. "
+                f"Nothing has been changed. Opening now could put an older "
+                f"database over a newer one."
+            ) from error
 
     def _say_if_another_machine_has_been_here(self, there: MirrorState) -> None:
         """Make the one thing this arrangement cannot do visible when it starts.
@@ -211,11 +317,21 @@ class MirroredDatabase:
         As a database and not as bytes: one that stopped mid-transaction has
         a journal beside it, and the bytes of the file alone are the half of
         a change SQLite would have rolled away.
+
+        Not read-only, which is what this did first. A viewer killed inside
+        a commit leaves a journal holding the pages it was replacing, and
+        rolling that back means writing them back into the file. SQLite
+        3.7.17, which is what CentOS 7 has, refuses: "attempt to write a
+        readonly database", and the window never opened. Newer SQLite
+        rolls back in its own cache and reads straight through, which is
+        why a Mac said this was fine four times running. Opening for
+        writing recovers it: the rollback happens, the journal goes, and
+        this is the one moment the share is written to on purpose.
         """
         self.working_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = self._temporary(self.working_path)
         try:
-            source = sqlite3.connect(f"file:{self.home_path}?mode=ro", uri=True)
+            source = sqlite3.connect(self.home_path)
             try:
                 target = sqlite3.connect(temporary)
                 try:
@@ -241,10 +357,23 @@ class MirroredDatabase:
         )
 
     def _sweep_leftovers(self) -> None:
-        """Temporary files of a copy that was interrupted. Never the copy."""
-        for folder in {self.working_path.parent, self.home_path.parent}:
+        """Temporary files of a copy that was interrupted. Never the copy.
+
+        Ours by name, not everything shaped like a temporary file. The
+        earlier glob took any *.tmp-* in the share folder and in the local
+        folder, which is another window's copy in flight when two databases
+        are open at once - and deleting the file it is between writing and
+        renaming leaves it renaming nothing.
+        """
+        ours = (
+            self.working_path,
+            self.local_state_path,
+            self.home_path,
+            self.state_path,
+        )
+        for path in ours:
             try:
-                entries = list(folder.glob("*.tmp-*"))
+                entries = list(path.parent.glob(f"{path.name}.tmp-*"))
             except OSError:
                 continue
             for entry in entries:
@@ -256,7 +385,9 @@ class MirroredDatabase:
     # ---- copying -------------------------------------------------------
 
     def _temporary(self, beside: Path) -> Path:
-        return beside.with_name(f"{beside.name}.tmp-{os.getpid()}")
+        return beside.with_name(
+            f"{beside.name}.tmp-{os.getpid()}-{next(self._temporaries)}"
+        )
 
     def keep_young(self) -> None:
         """Move the working file's timestamps forward, so nothing sweeps it.
@@ -296,6 +427,10 @@ class MirroredDatabase:
 
     def snapshot(self, *, verify: bool = False) -> bool:
         """Put the working file on the share. False when there was no need."""
+        with self._copying:
+            return self._snapshot(verify=verify)
+
+    def _snapshot(self, *, verify: bool) -> bool:
         if not self.changed():
             return False
         try:
@@ -343,7 +478,12 @@ class MirroredDatabase:
                 here.stat().st_size,
                 digest,
             )
-            for where in (self.state_path, self.local_state_path):
+            # Here first. A kill between the two used to leave the share
+            # claiming a serial this machine had not reached, so the next
+            # start read the true working file as superseded and set it
+            # aside. The other order is harmless: a local serial ahead of
+            # the share just means the working file wins, which it should.
+            for where in (self.local_state_path, self.state_path):
                 self._put(state.as_json().encode("utf-8"), where)
         except (OSError, sqlite3.Error) as error:
             operations_log.problem(
@@ -365,9 +505,11 @@ class MirroredDatabase:
             os.fsync(writing.fileno())
         temporary.replace(destination)
 
-    @classmethod
-    def _put(cls, payload: bytes, destination: Path) -> None:
-        temporary = destination.with_name(f"{destination.name}.tmp-{os.getpid()}")
+    @staticmethod
+    def _put(payload: bytes, destination: Path) -> None:
+        temporary = destination.with_name(
+            f"{destination.name}.tmp-{os.getpid()}-{uuid4().hex[:8]}"
+        )
         with temporary.open("wb") as writing:
             writing.write(payload)
             writing.flush()

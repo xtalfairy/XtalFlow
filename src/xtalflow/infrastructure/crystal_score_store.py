@@ -267,13 +267,23 @@ class MemoryCrystalScoreStore:
 def crystal_score_database(review_database_path: Path, filename: str) -> Path:
     """The score file's place: beside the review database, never inside it.
 
-    Beside the working copy, then, now that the review database is kept on
-    local disk - and so off the share, where a connection was being opened
-    and a lock taken for every call of a store that opens one per call.
+    Beside the one in the home folder, and not beside the working copy on
+    local disk, even though the review database it belongs to is opened
+    from there. Two reasons, and the second is the one that decided it.
 
-    No copy of it is kept on the share, and that is the point of the two
-    reasons above: everything here is derived, so the worst a lost file
-    costs is the thirty seconds of scoring that rebuilds it. Copying it
-    would be ten seconds of network for something nobody would miss.
+    The first is that the four accounts here already have this file in the
+    home folder, holding 1381 rows between them. Looking beside the working
+    copy instead finds nothing and quietly starts again from empty.
+
+    The second is that one table in it is not derived. Scores are: lose them
+    and rescoring rebuilds them in about thirty seconds. ``mark_ordering``
+    is the order in force the first time each image was marked - the walk
+    that led the user to it - and nothing can reconstruct that afterwards.
+    The cost of losing a row is bounded, a plate that cannot be used to
+    measure the model, but it is not a cost that can be paid back. That is
+    not something to keep in a folder swept every thirty days.
+
+    So this file is still read and written on the share, one connection per
+    call, which is what it has always done.
     """
     return Path(review_database_path).expanduser().parent / filename

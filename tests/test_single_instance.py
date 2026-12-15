@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import stat
 import time
 from pathlib import Path
+
+import pytest
 
 from xtalflow.infrastructure import local_storage
 from xtalflow.infrastructure.single_instance import (
@@ -171,3 +174,51 @@ def test_a_lock_held_for_a_month_is_kept_too_young_to_sweep(
         assert lock.lock_path.stat().st_mtime > a_month_ago + 24 * 60 * 60
     finally:
         lock.release()
+
+
+def test_a_folder_another_account_left_behind_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/var/tmp is writable by everyone and the name is the account's uid.
+
+    So another of the eleven accounts on this machine can make the folder,
+    or a link pointing wherever it likes, before XtalFlow first runs there.
+    What it leaves then holds the database and the lock.
+    """
+    monkeypatch.delenv(local_storage.FOLDER_VARIABLE, raising=False)
+    refused, allowed = tmp_path / "refused", tmp_path / "allowed"
+    refused.mkdir()
+    allowed.mkdir()
+    monkeypatch.setattr(local_storage, "BASES", (str(refused), str(allowed)))
+    somebody_else = refused / f"xtalflow-{os.getuid()}"
+    somebody_else.mkdir()
+    real_lstat = Path.lstat
+
+    def not_ours(self):  # type: ignore[no-untyped-def]
+        about = real_lstat(self)
+        if self == somebody_else:
+            return os.stat_result(
+                (about.st_mode, about.st_ino, about.st_dev, about.st_nlink,
+                 about.st_uid + 1, about.st_gid, about.st_size,
+                 int(about.st_atime), int(about.st_mtime), int(about.st_ctime))
+            )
+        return about
+
+    monkeypatch.setattr(Path, "lstat", not_ours)
+
+    assert local_storage.local_folder().parent == allowed
+
+
+def test_a_folder_of_ours_that_is_open_to_everyone_is_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ours, so it is used - but not left readable by the other accounts."""
+    monkeypatch.delenv(local_storage.FOLDER_VARIABLE, raising=False)
+    monkeypatch.setattr(local_storage, "BASES", (str(tmp_path),))
+    loose = tmp_path / f"xtalflow-{os.getuid()}"
+    loose.mkdir(mode=0o777)
+
+    folder = local_storage.local_folder()
+
+    assert folder == loose
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700

@@ -25,6 +25,7 @@ another's files.
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -38,6 +39,33 @@ BASES = ("/var/tmp", "/tmp")
 # Where to put it instead, said outright. A site whose /var/tmp is not local,
 # or a test run that must leave nothing behind on the machine it ran on.
 FOLDER_VARIABLE = "XTALFLOW_LOCAL_DIR"
+
+
+def _is_ours(folder: Path) -> bool:
+    """Whether this folder is this account's own, and nobody else's way in.
+
+    /var/tmp is writable by everyone, and the name is the account's user id,
+    so another of the accounts on this machine can make the folder - or a
+    link pointing somewhere of its choosing - before XtalFlow first runs.
+    mkdir(exist_ok=True) accepts whatever it finds, and what it finds then
+    holds the database and the lock. A directory of ours that somebody has
+    opened up is closed again; anything else is refused and the next place
+    on the list is tried.
+    """
+    try:
+        about = folder.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(about.st_mode):
+        return False  # A link, among other things.
+    if about.st_uid != os.getuid():
+        return False
+    if about.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        try:
+            folder.chmod(0o700)
+        except OSError:
+            return False
+    return True
 
 
 def local_folder() -> Path:
@@ -63,6 +91,6 @@ def local_folder() -> Path:
             folder.mkdir(mode=0o700, exist_ok=True)
         except OSError:
             continue
-        if os.access(folder, os.W_OK):
+        if _is_ours(folder) and os.access(folder, os.W_OK):
             return folder
     raise OSError("no folder on local storage this account can write to")

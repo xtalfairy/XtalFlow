@@ -2811,7 +2811,7 @@ class ViewerWindow(QMainWindow):
                     OnnxCrystalScorer(self.settings.crystal_model_path),
                     SQLiteCrystalScoreStore(
                         crystal_score_database(
-                            self.review_store.database_path,
+                            self.review_store.home_path,
                             self.settings.crystal_score_database_filename,
                         )
                     ),
@@ -4456,7 +4456,7 @@ def main(argv: list[str] | None = None) -> int:
             "database-working-copy", working=working_path, home=database_path
         )
     try:
-        review_store = SQLiteReviewStore(working_path)
+        review_store = SQLiteReviewStore(working_path, home_path=database_path)
     except ReviewPersistenceError as error:
         operations_log.problem(
             "review-store-refused", path=database_path, reason=str(error)

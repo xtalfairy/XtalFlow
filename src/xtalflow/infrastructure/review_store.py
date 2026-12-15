@@ -26,8 +26,20 @@ class SQLiteReviewStore:
     XtalFlow. Fragment libraries are read from their CSV files, not from here.
     """
 
-    def __init__(self, database_path: Path | str) -> None:
+    def __init__(
+        self, database_path: Path | str, *, home_path: Path | str | None = None
+    ) -> None:
         self.database_path = Path(database_path).expanduser()
+        # Where this database belongs when the one being opened is a working
+        # copy on local disk. Anything that has to outlive the working copy
+        # goes here and not beside it: /var/tmp is cleared of what nobody
+        # has touched for thirty days, and the share is the only place an
+        # account keeps across machines and reinstalls.
+        self.home_path = (
+            Path(home_path).expanduser()
+            if home_path is not None
+            else self.database_path
+        )
         self._closed = False
         self.upgrade_backup_path: Path | None = None
         try:
@@ -59,9 +71,10 @@ class SQLiteReviewStore:
         """Copy the database before changing its schema; no backup, no upgrade."""
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         version = schema_version(self._connection)
-        backup_path = self.database_path.with_name(
-            f"{self.database_path.name}.schema{version}-{stamp}.bak"
+        backup_path = self.home_path.with_name(
+            f"{self.home_path.name}.schema{version}-{stamp}.bak"
         )
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
         backup = sqlite3.connect(backup_path)
         try:
             self._connection.backup(backup)

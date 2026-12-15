@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import sqlite3
 import time
 from pathlib import Path
@@ -27,6 +28,29 @@ def _database(path: Path, *rows: str) -> None:
     connection.executemany("insert into t values (?)", [(row,) for row in rows])
     connection.commit()
     connection.close()
+
+
+def _not_this_machine() -> str:
+    """A host name that is not this one, on whichever host this runs.
+
+    The literal "anode6" is not that: on a machine actually called anode6
+    the check being tested here is correctly quiet, and the test fails for
+    being right.
+    """
+    return f"{socket.gethostname()}-not-this-one"
+
+
+def _tables(path: Path) -> set[str]:
+    connection = sqlite3.connect(path)
+    try:
+        return {
+            name
+            for (name,) in connection.execute(
+                "select name from sqlite_master where type = 'table'"
+            )
+        }
+    finally:
+        connection.close()
 
 
 def _rows(path: Path) -> list[str]:
@@ -113,16 +137,31 @@ def test_a_copy_that_is_ahead_is_not_chosen_without_saying_so(
     ahead = MirrorState.read(mirror.state_path)
     mirror._put(
         MirrorState(
-            ahead.serial + 5, "anode6", "2026-12-15T10:00:00+00:00", 0, ""
+            ahead.serial + 5, _not_this_machine(), "2026-12-15T10:00:00+00:00", 0, ""
         ).as_json().encode("utf-8"),
         mirror.state_path,
     )
 
-    again = _mirror(tmp_path)
-    assert "from the other machine" in _rows(again.open())
+    said: list[str] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            said.append(record.getMessage())
+
+    logger = logging.getLogger("xtalflow.operations")
+    handler = Collect()
+    logger.addHandler(handler)
+    try:
+        again = _mirror(tmp_path)
+        assert "from the other machine" in _rows(again.open())
+    finally:
+        logger.removeHandler(handler)
+
     kept = list((tmp_path / "local").glob("*.superseded-*"))
     assert len(kept) == 1, kept
     assert "here" in _rows(kept[0])
+    # The half the name is about, and which nothing here used to check.
+    assert any("database-copy-is-ahead" in line for line in said), said
 
 
 def test_a_share_copy_that_cannot_be_read_stops_everything(tmp_path: Path) -> None:
@@ -150,9 +189,11 @@ def test_the_share_is_left_holding_a_database_and_nothing_else(
 ) -> None:
     """No journal, no half-written temporary, no -wal.
 
-    A SQLite connection is never opened on the share while this runs, so the
-    share never sees a lock. What lands there is bytes under a temporary
-    name and then a rename.
+    What this can see is what is left in the folder, which is the claim it
+    makes: one self-contained database and its sidecar. That no lock is
+    taken on the share while the window runs is a different claim, and a
+    listing afterwards cannot see it - a connection opened and closed would
+    leave the same two files.
     """
     mirror = _mirror(tmp_path)
     _database(mirror.home_path, "first")
@@ -219,6 +260,12 @@ def test_the_window_opens_the_working_copy_and_not_the_share(
     working = list(local_folder().glob("*-reviews.sqlite3"))
     assert len(working) == 1, working
     assert "first" in _rows(working[0])
+    # mirror.open() alone would make that file holding "first", so the two
+    # assertions above pass whether or not the store was ever handed it.
+    # What the store opened is what the store built its schema in. (The
+    # share has it too by now, because closing copies the working file
+    # there, which is the point of the whole arrangement.)
+    assert "image_set_image_review" in _tables(working[0]), _tables(working[0])
 
 
 def test_what_lands_on_the_share_is_one_self_contained_file(
@@ -278,7 +325,7 @@ def test_a_copy_another_machine_wrote_is_called_out_at_startup(
     mirror.open()
     mirror.snapshot()
     mirror._put(
-        MirrorState(1, "anode6", "2026-12-15T10:00:00+00:00", 0, "")
+        MirrorState(1, _not_this_machine(), "2026-12-15T10:00:00+00:00", 0, "")
         .as_json()
         .encode("utf-8"),
         mirror.state_path,
@@ -302,7 +349,7 @@ def test_a_copy_another_machine_wrote_is_called_out_at_startup(
         logger.removeHandler(handler)
 
     assert any("database-copy-from-another-machine" in line for line in said), said
-    assert any("anode6" in line for line in said), said
+    assert any(_not_this_machine() in line for line in said), said
 
 
 def test_a_database_left_open_and_idle_is_kept_too_young_to_sweep(
@@ -356,3 +403,337 @@ def test_a_working_copy_that_vanished_is_said_and_not_shrugged_at(
 
     vanished = [line for line in said if "database-working-copy-vanished" in line]
     assert len(vanished) == 1, said
+
+
+def test_the_share_is_not_read_as_a_read_only_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A viewer killed inside a commit leaves a journal holding the pages it
+    was replacing, and rolling that back means writing them back into the
+    file. SQLite 3.7.17, which is what CentOS 7 has, refuses with "attempt
+    to write a readonly database" and the window never opens.
+
+    This is asserted on how the file is opened rather than on what happens,
+    because what happens depends on the SQLite underneath: 3.51 rolls back
+    in its own cache and reads a hot journal straight through, so the
+    functional test below passes on a Mac whether this is fixed or not.
+    This one fails anywhere.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    asked_for: list[tuple[str, bool]] = []
+    real_connect = sqlite3.connect
+
+    def watch(target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        asked_for.append((str(target), bool(kwargs.get("uri"))))
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", watch)
+    mirror.open()
+
+    home = [target for target, _ in asked_for if str(mirror.home_path) in target]
+    assert home, f"the share was never opened at all: {asked_for}"
+    assert not any("mode=ro" in target for target in home), home
+
+
+def test_a_share_copy_with_a_hot_journal_still_opens(tmp_path: Path) -> None:
+    """The whole of it, for the machine where the version makes it fail.
+
+    An UPDATE over rows that already exist, killed before it commits: the
+    journal then holds the original pages, so the rollback has to write
+    them back. On this Mac's 3.51 this passes without the fix; on the
+    beamline's 3.7.17 it does not, and the beamline is the one that counts.
+    """
+    import subprocess
+    import sys
+
+    mirror = _mirror(tmp_path)
+    mirror.home_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sqlite3, os\n"
+            f"c = sqlite3.connect({str(mirror.home_path)!r}, isolation_level=None)\n"
+            "c.execute('pragma journal_mode=delete')\n"
+            "c.execute('create table t(a text)')\n"
+            "c.executemany('insert into t values (?)', [('x' * 500,)] * 2000)\n"
+            "c.execute('begin')\n"
+            "c.execute(\"update t set a = 'z'\")\n"
+            "os.kill(os.getpid(), 9)\n",
+        ],
+        check=False,
+    )
+    assert Path(f"{mirror.home_path}-journal").exists(), "no hot journal: void"
+
+    working = mirror.open()
+
+    assert _rows(working) == ["x" * 500] * 2000
+
+
+def test_work_written_straight_to_the_share_is_not_run_over(tmp_path: Path) -> None:
+    """The serial counts this working file's own copies and nothing else.
+
+    So a share copy written by something else carries the same serial and
+    loses: the working file opens, and the first copy ten seconds later
+    puts it over the newer one, with nothing said and nothing kept. Three
+    things write the share that way, and one of them is XtalFlow's own
+    fallback for when there is nowhere local to work.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "work in the usual way")
+    assert mirror.snapshot(verify=True)
+    mirror.close(wait_seconds=1.0)
+
+    _database(mirror.home_path, "written straight to the share")
+
+    again = _mirror(tmp_path)
+    opened = again.open()
+
+    assert "written straight to the share" in _rows(opened)
+    assert list(again.working_path.parent.glob("*.superseded-*"))
+    again.snapshot(verify=True)
+    assert "written straight to the share" in _rows(mirror.home_path)
+
+
+def test_a_share_copy_that_cannot_be_read_at_all_stops_the_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cannot tell must not become fine to write over.
+
+    Reading the share can fail for reasons that are not "it is not there":
+    a stale handle after the server restarts, a share that went away
+    mid-session. Treating that as "unchanged" is how an older database
+    ends up over a newer one.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "work")
+    assert mirror.snapshot(verify=True)
+
+    real_open = Path.open
+
+    def refuse(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if self == mirror.home_path:
+            raise OSError(116, "Stale file handle")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", refuse)
+
+    with pytest.raises(HomeCopyUnreadable):
+        _mirror(tmp_path).open()
+
+
+def test_a_sidecar_full_of_nonsense_does_not_kill_the_opening(
+    tmp_path: Path,
+) -> None:
+    """A number that is not one is still valid JSON.
+
+    The int() calls sat outside the try, so {"serial": "abc"} raised out of
+    open() past everything main() catches. The program is launched from an
+    icon: there is no terminal for that traceback to land in, and the
+    window simply never appears.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    mirror.state_path.parent.mkdir(parents=True, exist_ok=True)
+    mirror.state_path.write_text('{"serial": "abc", "size": null}')
+
+    assert _rows(mirror.open()) == ["first"]
+
+
+def test_a_share_that_cannot_be_looked_at_does_not_become_an_empty_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """exists() answers False to every error, not only to "it is not there".
+
+    A stale handle after the server restarts reads as "no database here",
+    and the step after that answer is to open a new empty one and copy it
+    over the real thing ten seconds later.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "the only copy")
+    real_stat = Path.stat
+
+    def stale(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if self == mirror.home_path:
+            raise OSError(116, "Stale file handle")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stale)
+
+    with pytest.raises(HomeCopyUnreadable):
+        mirror.open()
+    assert not mirror.working_path.exists()
+
+
+def test_another_database_copy_in_flight_is_left_alone(tmp_path: Path) -> None:
+    """Two databases can be open at once: the lock is per database.
+
+    The sweep took any *.tmp-* in the share folder and in the local folder,
+    so one window starting deleted the file another was between writing and
+    renaming - and renaming nothing is what follows.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    in_flight = mirror.home_path.with_name("another.sqlite3.tmp-9999-0")
+    in_flight.parent.mkdir(parents=True, exist_ok=True)
+    in_flight.write_bytes(b"a copy somebody else is making")
+    ours = mirror.home_path.with_name(f"{mirror.home_path.name}.tmp-9999-0")
+    ours.write_bytes(b"ours, interrupted")
+
+    mirror.open()
+
+    assert in_flight.exists(), "another window's copy in flight was deleted"
+    assert not ours.exists(), "our own leftover was not cleared"
+
+
+def test_the_local_sidecar_is_written_before_the_share_one(
+    tmp_path: Path,
+) -> None:
+    """A kill between the two: the order decides which way it goes wrong.
+
+    Share first left it claiming a serial this machine had not reached, so
+    the next start read the true working file as superseded and set it
+    aside. Local first is harmless - a local serial ahead of the share
+    means the working file wins, which it should.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "work")
+    written: list[Path] = []
+    put = MirroredDatabase._put
+
+    def watch(payload: bytes, destination: Path) -> None:
+        written.append(destination)
+        put(payload, destination)
+
+    object.__setattr__(mirror, "_put", watch)
+    assert mirror.snapshot()
+
+    assert written == [mirror.local_state_path, mirror.state_path], written
+
+
+def test_the_backup_taken_before_a_schema_change_goes_to_the_share(
+    tmp_path: Path,
+) -> None:
+    """"No backup, no upgrade" - and then the backup was put on local disk.
+
+    Beside the working copy, where what clears /var/tmp reaches it after
+    thirty days and the share never does. It is the only copy of the schema
+    as it was before XtalFlow changed it.
+    """
+    from xtalflow.infrastructure.review_store import SQLiteReviewStore
+
+    mirror = MirroredDatabase(tmp_path / "share" / "reviews.sqlite3")
+    mirror.home_path.parent.mkdir(parents=True, exist_ok=True)
+    older = SQLiteReviewStore(mirror.home_path)
+    older.close()
+    connection = sqlite3.connect(mirror.home_path)
+    connection.execute("PRAGMA user_version = 1")  # an older schema
+    connection.close()
+
+    assert main(
+        [
+            "--root",
+            str(tmp_path),
+            "--allow-local-image-root",
+            "--plate",
+            "1070",
+            "--plate-format",
+            SWISSCI_MIDI_3_LENS.id,
+            "--review-db",
+            str(mirror.home_path),
+        ]
+    ) == 2
+
+    on_the_share = list(mirror.home_path.parent.glob("*.bak"))
+    assert on_the_share, "no backup was taken at all, so this proves nothing"
+    assert not list(local_folder().glob("*.bak")), "the backup is on local disk"
+
+
+def test_the_copy_that_loses_is_kept_where_the_sweep_cannot_reach_it(
+    tmp_path: Path,
+) -> None:
+    """It is somebody's afternoon, and local disk is not where it belongs.
+
+    What clears /var/tmp reaches it in thirty days, and a reinstalled
+    machine sooner.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "the work that is about to lose")
+    assert mirror.snapshot(verify=True)
+    _database(mirror.home_path, "written straight to the share")
+
+    _mirror(tmp_path).open()
+
+    kept = list(mirror.home_path.parent.glob("*.superseded-*"))
+    assert kept, "nothing was kept on the share"
+    assert "the work that is about to lose" in _rows(kept[0])
+
+
+def test_two_copies_never_run_at_the_same_time(tmp_path: Path) -> None:
+    """close() starts a second copy while the ticker is still stuck.
+
+    Which is what a stall produces, and the two used the same temporary
+    names: each read the other's half-written file, each deleted the
+    other's in its own finally, and whichever renamed first left the other
+    writing into the live copy on the share.
+    """
+    import threading
+
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "work")
+    inside: list[str] = []
+    real_write_out = mirror._write_out
+
+    def slow(source: Path, temporary: Path, destination: Path) -> None:
+        inside.append("in")
+        time.sleep(0.2)
+        inside.append("out")
+        real_write_out(source, temporary, destination)
+
+    object.__setattr__(mirror, "_write_out", slow)
+    both = [
+        threading.Thread(target=lambda: mirror.snapshot()),
+        threading.Thread(target=lambda: mirror.snapshot(verify=True)),
+    ]
+    for thread in both:
+        thread.start()
+    for thread in both:
+        thread.join(timeout=5)
+
+    # "in out in out", never "in in": one at a time, whoever waits.
+    assert inside == ["in", "out"] or inside == ["in", "out", "in", "out"], inside
+
+
+def test_the_score_file_is_looked_for_on_the_share(tmp_path: Path) -> None:
+    """It holds one table nothing can rebuild, so not on swept local disk.
+
+    mark_ordering is the order in force the first time each image was
+    marked. The four accounts here have 1381 rows of it, in the home
+    folder; looking beside the working copy finds nothing and starts again
+    from empty.
+    """
+    from xtalflow.infrastructure.crystal_score_store import crystal_score_database
+    from xtalflow.infrastructure.review_store import SQLiteReviewStore
+
+    mirror = MirroredDatabase(tmp_path / "share" / "reviews.sqlite3")
+    mirror.home_path.parent.mkdir(parents=True, exist_ok=True)
+    working = mirror.open()
+    store = SQLiteReviewStore(working, home_path=mirror.home_path)
+    try:
+        where = crystal_score_database(store.home_path, "crystal_scores.sqlite3")
+    finally:
+        store.close()
+
+    assert where.parent == mirror.home_path.parent, where
+    assert where.parent != mirror.working_path.parent

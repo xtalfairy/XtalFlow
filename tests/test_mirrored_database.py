@@ -233,17 +233,20 @@ def test_what_lands_on_the_share_is_one_self_contained_file(
     mirror.working_path.parent.mkdir(parents=True)
     writer = sqlite3.connect(mirror.working_path)
     writer.execute("pragma journal_mode=wal")
+    # Open and un-checkpointed throughout, rather than closed while a second
+    # connection holds the log open: whether closing folds the log in
+    # depends on the SQLite underneath, and the beamline's is 3.7.17, where
+    # it did and this test's own setup fell apart.
+    writer.execute("pragma wal_autocheckpoint=0")
     writer.execute("create table t(a text)")
     writer.execute("insert into t values ('only in the log')")
     writer.commit()
-    holder = sqlite3.connect(mirror.working_path)
-    writer.close()
-    assert Path(f"{mirror.working_path}-wal").exists()
+    assert Path(f"{mirror.working_path}-wal").stat().st_size > 0
 
     try:
         assert mirror.snapshot(verify=True)
     finally:
-        holder.close()
+        writer.close()
 
     assert sorted(entry.name for entry in mirror.home_path.parent.iterdir()) == [
         "reviews.sqlite3",

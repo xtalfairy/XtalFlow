@@ -76,6 +76,8 @@ def _no_worker_outlives_its_test():
             "_plate_listing_poll",
             "_crystal_scoring_timer",
             "_share_check_timer",
+            "_keep_local_files_young",
+            "_mirror_has_something_to_say",
         ):
             held = getattr(widget, timer, None)
             if held is not None:
@@ -86,6 +88,11 @@ def _no_worker_outlives_its_test():
         # between images, and its poll is stopped with the others.
         workers.append(getattr(widget, "_share_worker", None))
         workers.append(getattr(widget, "_plate_listing_worker", None))
+        # And the copying, which is a thread of its own writing into the
+        # folder pytest is about to delete. Its own close() joins it.
+        mirror = getattr(widget, "database_mirror", None)
+        if mirror is not None:
+            mirror.close(wait_seconds=2.0)
     for worker in workers:
         if worker is not None and worker.is_alive():
             # One image's detection is about a seventh of a second, and the

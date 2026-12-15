@@ -105,6 +105,7 @@ from xtalflow.infrastructure.instrument_config import (
     load_updates_match_plate,
 )
 from xtalflow.infrastructure.mirrored_database import (
+    CannotTellWhichCopyIsReal,
     HomeCopyUnreadable,
     MirroredDatabase,
 )
@@ -4454,6 +4455,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         mirror = MirroredDatabase(database_path)
         working_path = mirror.open()
+    except CannotTellWhichCopyIsReal as error:
+        operations_log.problem(
+            "database-copy-cannot-be-told-apart", home=database_path, reason=str(error)
+        )
+        print(f"xtalflow-viewer: {error}", file=sys.stderr)
+        _say_on_screen(app, str(error))
+        if lock is not None:
+            lock.release()
+        return 5
     except HomeCopyUnreadable as error:
         # The copy on the share cannot be read and there is nothing here.
         # Opening anyway would make an empty database and put it over the
@@ -4463,6 +4473,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"xtalflow-viewer: {error}", file=sys.stderr)
         _say_on_screen(app, str(error))
+        if lock is not None:
+            lock.release()
         return 4
     except OSError as error:
         # Nowhere local to put the working file. The share it is, which is
@@ -4483,6 +4495,10 @@ def main(argv: list[str] | None = None) -> int:
             "review-store-refused", path=database_path, reason=str(error)
         )
         print(f"xtalflow-viewer: {error}", file=sys.stderr)
+        if mirror is not None:
+            mirror.close(wait_seconds=1.0)
+        if lock is not None:
+            lock.release()
         return 2
     window = ViewerWindow(
         RockMakerImageRepository(

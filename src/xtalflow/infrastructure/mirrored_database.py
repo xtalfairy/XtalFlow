@@ -56,10 +56,12 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +73,15 @@ from xtalflow.infrastructure.local_storage import local_folder
 __all__ = ["MirroredDatabase", "MirrorState", "HomeCopyUnreadable"]
 
 EVERY_SECONDS = 10.0
+
+
+class CannotTellWhichCopyIsReal(RuntimeError):
+    """A working file with nothing beside it to say what it is.
+
+    Raised rather than guessed at: the guess being made - "no note means
+    serial zero" - loses every comparison, and so sets aside whichever of
+    the two copies is the newer.
+    """
 
 
 class HomeCopyUnreadable(RuntimeError):
@@ -93,11 +104,26 @@ class MirrorState:
     digest: str = ""
 
     @classmethod
-    def read(cls, path: Path) -> MirrorState:
+    def read(cls, path: Path) -> MirrorState | None:
+        """What the sidecar says, or None when there is no answer.
+
+        None and ``MirrorState()`` were the same thing, and they are not:
+        serial 0 reads as "this side has never copied anything", which loses
+        every comparison. A sidecar that was deleted, or could not be read,
+        says nothing at all, and guessing from it is how the newer of the
+        two copies gets set aside.
+        """
+        if not path.exists():
+            return None
+        state = cls._read(path)
+        return state
+
+    @classmethod
+    def _read(cls, path: Path) -> MirrorState | None:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
-                return cls()
+                return None
             return cls(
                 int(payload.get("serial", 0) or 0),
                 str(payload.get("host", "")),
@@ -110,7 +136,7 @@ class MirrorState:
             # {"serial": "abc"} into a startup that died with nothing on
             # screen - the program is launched from an icon, so there is no
             # terminal for a traceback to land in.
-            return cls()
+            return None
 
     def as_json(self) -> str:
         return json.dumps(
@@ -123,6 +149,9 @@ class MirrorState:
             },
             indent=2,
         ) + "\n"
+
+
+_HOST = re.sub(r"[^A-Za-z0-9]", "", socket.gethostname()) or "host"
 
 
 def _digest_of(path: Path) -> str:
@@ -187,9 +216,30 @@ class MirroredDatabase:
         if not self.working_path.exists():
             if self._home_copy_is_there():
                 self._take_from_home("the working copy was not here")
-            self._serial = there.serial
+            self._serial = there.serial if there is not None else 0
+            # Written now and not after the first copy ten seconds later. A
+            # working file with no note beside it cannot be compared with
+            # anything, and a kill inside those ten seconds used to leave
+            # exactly that.
+            self._write_state(
+                self._serial,
+                there.digest if there is not None else self._digest_of_home(),
+            )
             return self.working_path
-        if there.serial > here.serial:
+        if here is None:
+            # A working file is here and nothing says what it is. Guessing
+            # means reading "serial 0", which loses every comparison and so
+            # sets aside whichever of the two copies is the newer. Neither
+            # file is touched instead.
+            raise CannotTellWhichCopyIsReal(
+                f"There is a database at {self.working_path} and the note "
+                f"saying what it is has gone from {self.local_state_path}. "
+                f"Which of it and {self.home_path} is the newer cannot be "
+                f"told from here, and choosing wrong loses whichever it is. "
+                f"Nothing has been changed. Somebody has to look at the two "
+                f"files and keep one."
+            )
+        if there is not None and there.serial > here.serial:
             # The share has a copy nobody here made: another machine wrote
             # it, or this working file was put back by hand. Not chosen
             # silently either way - the loser of that choice is somebody's
@@ -240,9 +290,35 @@ class MirroredDatabase:
             self._take_from_home("the copy on the share had changed under it")
             self._serial = there.serial
             return self.working_path
-        self._serial = max(here.serial, there.serial)
-        self._say_if_another_machine_has_been_here(there)
+        self._serial = max(here.serial, there.serial if there is not None else 0)
+        if there is not None:
+            self._say_if_another_machine_has_been_here(there)
         return self.working_path
+
+    def _digest_of_home(self) -> str:
+        try:
+            return _digest_of(self.home_path)
+        except OSError:
+            return ""
+
+    def _write_state(self, serial: int, digest: str) -> None:
+        """Put the local note there, so the working file is never mute."""
+        try:
+            size = self.working_path.stat().st_size
+        except OSError:
+            size = 0
+        self._put(
+            MirrorState(
+                serial,
+                socket.gethostname(),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                size,
+                digest,
+            )
+            .as_json()
+            .encode("utf-8"),
+            self.local_state_path,
+        )
 
     def _home_copy_is_there(self) -> bool:
         """Whether the share holds a copy - and not whether we could look.
@@ -352,7 +428,11 @@ class MirroredDatabase:
         self.working_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = self._temporary(self.working_path)
         try:
-            source = sqlite3.connect(self.home_path)
+            # mode=rw, not a plain connect: writing, so the rollback can
+            # happen, but never creating. A plain connect makes an empty
+            # database if the file has gone between the look and the open,
+            # and then that empty database is what goes back to the share.
+            source = sqlite3.connect(f"file:{self.home_path}?mode=rw", uri=True)
             try:
                 target = sqlite3.connect(temporary)
                 try:
@@ -394,7 +474,11 @@ class MirroredDatabase:
         )
         for path in ours:
             try:
-                entries = list(path.parent.glob(f"{path.name}.tmp-*"))
+                # This host's, because the share is shared: the file
+                # another machine is between writing and renaming looks
+                # exactly like our own interrupted one, and deleting it
+                # leaves that machine renaming nothing.
+                entries = list(path.parent.glob(f"{path.name}.tmp-{_HOST}-*"))
             except OSError:
                 continue
             for entry in entries:
@@ -407,7 +491,7 @@ class MirroredDatabase:
 
     def _temporary(self, beside: Path) -> Path:
         return beside.with_name(
-            f"{beside.name}.tmp-{os.getpid()}-{next(self._temporaries)}"
+            f"{beside.name}.tmp-{_HOST}-{os.getpid()}-{next(self._temporaries)}"
         )
 
     def _tell(self, urgency: str, sentence: str) -> None:
@@ -431,11 +515,17 @@ class MirroredDatabase:
         program is the expensive way. Reading the file does not help -
         relatime moves the access time at most once a day and the sweep
         wants all three timestamps fresh.
+
+        The note beside it as well as the database. Touching only the
+        database left the note to be swept on its own, and a working file
+        whose note has gone cannot be compared with the copy on the share -
+        which is the one thing this must never be unable to do.
         """
-        try:
-            os.utime(self.working_path)
-        except OSError:
-            pass
+        for path in (self.working_path, self.local_state_path):
+            try:
+                os.utime(path)
+            except OSError:
+                pass
 
     def changed(self) -> bool:
         """Whether the working file has moved on since the last copy."""
@@ -558,7 +648,7 @@ class MirroredDatabase:
     @staticmethod
     def _put(payload: bytes, destination: Path) -> None:
         temporary = destination.with_name(
-            f"{destination.name}.tmp-{os.getpid()}-{uuid4().hex[:8]}"
+            f"{destination.name}.tmp-{_HOST}-{os.getpid()}-{uuid4().hex[:8]}"
         )
         with temporary.open("wb") as writing:
             writing.write(payload)
@@ -594,11 +684,13 @@ class MirroredDatabase:
     def close(self, *, wait_seconds: float = 5.0) -> None:
         """Stop copying, and put the last state of the database on the share.
 
-        Bounded: a share that is stalling takes a minute and a half, and the
+        Bounded, and ``wait_seconds`` is the whole of it rather than each
+        half: a share that is stalling takes a minute and a half, and the
         window is closing. Nothing is lost by giving up - the working file
         is on local disk and is still the real one - so this says so and
         lets go.
         """
+        started = time.monotonic()
         self._stop.set()
         thread, self._thread = self._thread, None
         if thread is not None:
@@ -619,7 +711,10 @@ class MirroredDatabase:
             target=last, name="xtalflow-mirror-last", daemon=True
         )
         closing.start()
-        if not finished.wait(wait_seconds):
+        # What is left of the five seconds, not another five. The window is
+        # shutting down on this thread and the person is waiting for it.
+        left = max(0.0, wait_seconds - (time.monotonic() - started))
+        if not finished.wait(left):
             operations_log.problem(
                 "database-copy-unfinished",
                 home=self.home_path,

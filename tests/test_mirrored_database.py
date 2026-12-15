@@ -14,6 +14,7 @@ import pytest
 from xtalflow.domain import SWISSCI_MIDI_3_LENS
 from xtalflow.infrastructure.local_storage import local_folder
 from xtalflow.infrastructure.mirrored_database import (
+    CannotTellWhichCopyIsReal,
     HomeCopyUnreadable,
     MirrorState,
     MirroredDatabase,
@@ -38,6 +39,12 @@ def _not_this_machine() -> str:
     being right.
     """
     return f"{socket.gethostname()}-not-this-one"
+
+
+def _digest(path: Path) -> str:
+    from xtalflow.infrastructure.mirrored_database import _digest_of
+
+    return _digest_of(path)
 
 
 def _tables(path: Path) -> set[str]:
@@ -365,11 +372,17 @@ def test_a_database_left_open_and_idle_is_kept_too_young_to_sweep(
     _database(mirror.home_path, "first")
     working = mirror.open()
     a_month_ago = time.time() - 31 * 24 * 60 * 60
-    os.utime(working, (a_month_ago, a_month_ago))
+    # The note beside it as well. Swept on its own it leaves a working file
+    # that cannot be compared with the copy on the share at all, which is
+    # worse than either of them being old.
+    for path in (working, mirror.local_state_path):
+        assert path.exists()
+        os.utime(path, (a_month_ago, a_month_ago))
 
     mirror.keep_young()
 
-    assert working.stat().st_mtime > a_month_ago + 24 * 60 * 60
+    for path in (working, mirror.local_state_path):
+        assert path.stat().st_mtime > a_month_ago + 24 * 60 * 60, path
 
 
 def test_a_working_copy_that_vanished_is_said_and_not_shrugged_at(
@@ -571,23 +584,34 @@ def test_a_share_that_cannot_be_looked_at_does_not_become_an_empty_database(
 
 
 def test_another_database_copy_in_flight_is_left_alone(tmp_path: Path) -> None:
-    """Two databases can be open at once: the lock is per database.
+    """Two databases can be open at once: the lock is per database. And the
+    share is shared, so a second machine's copy of this same database can
+    be in flight in that folder while this one starts.
 
-    The sweep took any *.tmp-* in the share folder and in the local folder,
-    so one window starting deleted the file another was between writing and
-    renaming - and renaming nothing is what follows.
+    The sweep took any *.tmp-* in either folder, so a window starting
+    deleted the file another was between writing and renaming - and
+    renaming nothing is what follows.
     """
     mirror = _mirror(tmp_path)
     _database(mirror.home_path, "first")
-    in_flight = mirror.home_path.with_name("another.sqlite3.tmp-9999-0")
-    in_flight.parent.mkdir(parents=True, exist_ok=True)
-    in_flight.write_bytes(b"a copy somebody else is making")
-    ours = mirror.home_path.with_name(f"{mirror.home_path.name}.tmp-9999-0")
+    from xtalflow.infrastructure.mirrored_database import _HOST
+
+    mirror.home_path.parent.mkdir(parents=True, exist_ok=True)
+    another_database = mirror.home_path.with_name(
+        f"another.sqlite3.tmp-{_HOST}-9999-0"
+    )
+    another_database.write_bytes(b"a copy of a different database, in flight")
+    another_machine = mirror.home_path.with_name(
+        f"{mirror.home_path.name}.tmp-someotherhost-9999-0"
+    )
+    another_machine.write_bytes(b"the same database, from a machine that is not this one")
+    ours = mirror.home_path.with_name(f"{mirror.home_path.name}.tmp-{_HOST}-9999-0")
     ours.write_bytes(b"ours, interrupted")
 
     mirror.open()
 
-    assert in_flight.exists(), "another window's copy in flight was deleted"
+    assert another_database.exists(), "another database's copy in flight was deleted"
+    assert another_machine.exists(), "another machine's copy in flight was deleted"
     assert not ours.exists(), "our own leftover was not cleared"
 
 
@@ -711,8 +735,13 @@ def test_two_copies_never_run_at_the_same_time(tmp_path: Path) -> None:
     for thread in both:
         thread.join(timeout=5)
 
-    # "in out in out", never "in in": one at a time, whoever waits.
-    assert inside == ["in", "out"] or inside == ["in", "out", "in", "out"], inside
+    # Asked, rather than assumed: join(timeout) returns either way, and a
+    # second thread deadlocked before _write_out leaves ["in", "out"],
+    # which would otherwise read as "one at a time, as intended".
+    assert not any(thread.is_alive() for thread in both), "a copy is still stuck"
+    # Never "in in". One "in out" is honest too: the second finds nothing
+    # changed and says so, which it can only do after the first let go.
+    assert inside in (["in", "out"], ["in", "out", "in", "out"]), inside
 
 
 def test_the_score_file_is_looked_for_on_the_share(tmp_path: Path) -> None:
@@ -770,6 +799,8 @@ def test_a_share_that_will_not_take_the_copy_is_mentioned_once(
     And it is the mild one: the working file is the real one and nothing is
     lost while the window stays open.
     """
+    if os.getuid() == 0:
+        pytest.skip("a mode of 0500 does not stop root, so this would prove nothing")
     mirror = _mirror(tmp_path)
     _database(mirror.home_path, "first")
     working = mirror.open()
@@ -832,3 +863,73 @@ def test_the_startup_message_reaches_the_window_and_not_only_the_log(
         message for message in shown if "had been changed by something other" in message
     ]
     assert about_the_database, shown
+
+
+def test_a_working_file_with_no_note_beside_it_is_not_guessed_at(
+    tmp_path: Path,
+) -> None:
+    """"No note" was being read as "serial 0", which loses every comparison.
+
+    So whichever of the two copies is the newer gets set aside: a note
+    swept on its own, or deleted, and the share's older database becomes
+    the one in use.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "work only this machine has")
+    assert mirror.snapshot(verify=True)
+    _database(mirror.home_path, "an older database put back by hand")
+    mirror.local_state_path.unlink()
+
+    with pytest.raises(CannotTellWhichCopyIsReal):
+        _mirror(tmp_path).open()
+
+    assert "work only this machine has" in _rows(mirror.working_path)
+    assert not list(mirror.working_path.parent.glob("*.superseded-*"))
+
+
+def test_a_working_file_has_a_note_from_the_moment_it_exists(
+    tmp_path: Path,
+) -> None:
+    """Or a kill in the first ten seconds leaves one that cannot be judged.
+
+    The note used to be written by the first copy, which is ten seconds
+    after the working file appears.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+
+    mirror.open()
+
+    assert mirror.local_state_path.exists()
+    here = MirrorState.read(mirror.local_state_path)
+    assert here is not None and here.digest == _digest(mirror.home_path)
+
+
+def test_a_share_copy_that_went_away_is_not_made_again_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between looking and opening, the file can go.
+
+    A plain connect then makes an empty database at that path, backs it up
+    here, and the schema and every later copy go over whatever the share
+    was meant to hold.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    real_stat = Path.stat
+    taken = {"away": False}
+
+    def vanish(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        outcome = real_stat(self, *args, **kwargs)
+        if self == mirror.home_path and not taken["away"]:
+            taken["away"] = True
+            mirror.home_path.unlink()
+        return outcome
+
+    monkeypatch.setattr(Path, "stat", vanish)
+
+    with pytest.raises(HomeCopyUnreadable):
+        mirror.open()
+    assert not mirror.home_path.exists(), "an empty database was put on the share"

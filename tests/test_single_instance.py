@@ -222,3 +222,34 @@ def test_a_folder_of_ours_that_is_open_to_everyone_is_closed(
 
     assert folder == loose
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+
+
+def test_the_lock_is_let_go_when_the_opening_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every way out of main(), not only the one that worked.
+
+    The process ends a moment later and the kernel lets go of the
+    descriptor either way, so this costs nothing in use. It costs in a
+    test, and in anything that calls main() twice: the second call is
+    refused by the first call's own lock.
+    """
+    share = tmp_path / "share" / "reviews.sqlite3"
+    share.parent.mkdir(parents=True)
+    share.write_bytes(b"this is not a database")
+
+    arguments = [
+        "--root",
+        str(tmp_path),
+        "--allow-local-image-root",
+        "--plate",
+        "1070",
+        "--plate-format",
+        SWISSCI_MIDI_3_LENS.id,
+        "--review-db",
+        str(share),
+    ]
+    assert main(arguments) == 4
+
+    # Not 3, which is what "another window already has this database" is.
+    assert main(arguments) == 4

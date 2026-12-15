@@ -1,0 +1,125 @@
+"""One window per database."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from xtalflow.infrastructure.single_instance import (
+    SingleInstanceLock,
+    lock_folder,
+)
+from xtalflow.domain import SWISSCI_MIDI_3_LENS
+from xtalflow.viewer import main
+
+
+def test_a_second_claim_on_one_database_is_refused_and_says_who_has_it(
+    tmp_path: Path,
+) -> None:
+    """Two windows writing one SQLite file is how it is damaged."""
+    database = tmp_path / "reviews.sqlite3"
+    held = SingleInstanceLock(database)
+    assert held.acquire() is None
+    try:
+        refused = SingleInstanceLock(database).acquire()
+        assert refused is not None
+        assert refused.pid == str(os.getpid())
+        assert "already open" in refused.sentence()
+    finally:
+        held.release()
+
+
+def test_the_next_window_opens_once_the_first_has_let_go(tmp_path: Path) -> None:
+    database = tmp_path / "reviews.sqlite3"
+    first = SingleInstanceLock(database)
+    assert first.acquire() is None
+    first.release()
+
+    second = SingleInstanceLock(database)
+    assert second.acquire() is None
+    second.release()
+
+
+def test_another_database_is_not_held_by_this_one(tmp_path: Path) -> None:
+    """--review-db on another file is another database, not another window."""
+    held = SingleInstanceLock(tmp_path / "reviews.sqlite3")
+    assert held.acquire() is None
+    try:
+        other = SingleInstanceLock(tmp_path / "other.sqlite3")
+        assert other.acquire() is None
+        other.release()
+    finally:
+        held.release()
+
+
+def test_the_lock_is_not_kept_beside_the_database(tmp_path: Path) -> None:
+    """The one place it must not be.
+
+    At this beamline the database is on NFS, where the advisory locks SQLite
+    uses are unreliable and where an open or a lock stalls for a minute and a
+    half when the share does. A lock that stalls, or that is silently not
+    held, is worse than none: it is believed.
+    """
+    database = tmp_path / "reviews.sqlite3"
+    lock = SingleInstanceLock(database)
+    assert lock.acquire() is None
+    try:
+        assert tmp_path not in lock.lock_path.parents
+        assert lock.lock_path.parent == lock_folder()
+        # Readable by this account alone: every account here runs its own.
+        assert oct(lock.lock_path.parent.stat().st_mode)[-3:] == "700"
+    finally:
+        lock.release()
+
+
+def test_a_note_nobody_managed_to_write_still_refuses(tmp_path: Path) -> None:
+    """The holder takes the lock first and describes itself after.
+
+    An empty note is reported as empty rather than guessed at: the refusal is
+    true either way and only the detail is missing.
+    """
+    database = tmp_path / "reviews.sqlite3"
+    held = SingleInstanceLock(database)
+    assert held.acquire() is None
+    try:
+        held.lock_path.write_text("")
+        refused = SingleInstanceLock(database).acquire()
+        assert refused is not None
+        assert refused.host == "" and refused.pid == ""
+        assert "already open on this computer." in refused.sentence()
+    finally:
+        held.release()
+
+
+def test_starting_a_second_viewer_on_one_database_stops_before_it_opens(
+    tmp_path: Path, capsys
+) -> None:
+    """And says so where a terminal would show it.
+
+    A plate that is not there, so that a run which gets past the lock ends
+    in the 2 of a missing plate instead of in the event loop. A test that
+    hangs when the guard is taken away is no evidence that the guard is
+    what stopped this.
+    """
+    database = tmp_path / "reviews.sqlite3"
+    held = SingleInstanceLock(database)
+    assert held.acquire() is None
+    try:
+        assert main(
+            [
+                "--root",
+                str(tmp_path),
+                "--allow-local-image-root",
+                "--plate",
+                "1070",
+                "--plate-format",
+                SWISSCI_MIDI_3_LENS.id,
+                "--review-db",
+                str(database),
+            ]
+        ) == 3
+        assert "already open" in capsys.readouterr().err
+        # Nothing was opened: no database file was made beside the lock.
+        assert not database.exists()
+    finally:
+        held.release()

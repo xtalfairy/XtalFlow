@@ -104,6 +104,7 @@ from xtalflow.infrastructure.instrument_config import (
     load_mount_commands,
     load_updates_match_plate,
 )
+from xtalflow.infrastructure.single_instance import SingleInstanceLock
 from xtalflow.infrastructure import operations_log
 from xtalflow.infrastructure.mounts import (
     IMAGE_SHARE,
@@ -268,6 +269,8 @@ class ViewerWindow(QMainWindow):
         self.current_calibration: ImageCalibration | None = None
         self._manual_calibration_points: list[tuple[float, float]] | None = None
         self.error_log_path: Path | None = None
+        # Released when this window closes; held for the session otherwise.
+        self.single_instance: SingleInstanceLock | None = None
         self._handling_unexpected_error = False
         self._target_summary_available = True
         self._plate_map_available = True
@@ -4016,6 +4019,11 @@ class ViewerWindow(QMainWindow):
         self._root_password = None
         if self.review_store is not None:
             self.review_store.close()
+        # After the store and not before: while the database is open this
+        # window is the one holding it, and the next one must keep being
+        # told so.
+        if self.single_instance is not None:
+            self.single_instance.release()
         super().closeEvent(event)
 
     def _read_images(self, message: str, task: Callable[[], T]) -> T | None:
@@ -4342,6 +4350,21 @@ def _log_qt_messages() -> None:
         pass
 
 
+def _say_on_screen(app: QApplication, message: str) -> None:
+    """Put a refusal where somebody who double-clicked an icon will see it.
+
+    Every other refusal in ``main`` is a line on stderr, which is right for
+    the terminal and invisible to the beamline, where XtalFlow is started
+    from a desktop icon: the window would simply never appear. Skipped with
+    no display, where there is nobody to read it and a modal dialog would
+    wait for a button nobody can press.
+    """
+    if app.platformName() in ("offscreen", "minimal", ""):
+        return
+    box = QMessageBox(QMessageBox.Warning, APP_WINDOW_TITLE, message)
+    box.exec_()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # Before anything that can fail: the first thing worth logging is a
@@ -4366,6 +4389,25 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     operations_log.record_startup(settings)
     try:
+        lock = SingleInstanceLock(database_path)
+        already = lock.acquire()
+    except OSError as error:
+        # No local folder to keep a lock in. Opening anyway is the lesser
+        # harm: a second window is a risk, and refusing every window is a
+        # certainty.
+        operations_log.problem("single-instance-unavailable", reason=str(error))
+        lock, already = None, None
+    if already is not None:
+        operations_log.problem(
+            "already-open",
+            path=database_path,
+            host=already.host or "-",
+            pid=already.pid or "-",
+        )
+        print(f"xtalflow-viewer: {already.sentence()}", file=sys.stderr)
+        _say_on_screen(app, already.sentence())
+        return 3
+    try:
         review_store = SQLiteReviewStore(database_path)
     except ReviewPersistenceError as error:
         operations_log.problem(
@@ -4382,6 +4424,7 @@ def main(argv: list[str] | None = None) -> int:
         settings=settings,
     )
     window.error_log_path = database_path.parent / "xtalflow-errors.log"
+    window.single_instance = lock
     # PyQt5 aborts the application on an unhandled slot exception unless a
     # custom hook is installed.
     sys.excepthook = window.handle_unexpected_error

@@ -159,6 +159,7 @@ class MirroredDatabase:
         self._serial = 0
         self._copied_from: tuple[float, int] | None = None
         self._said_it_vanished = False
+        self._copy_is_failing = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         # close() starts a second copy when the ticker is still stuck on the
@@ -167,6 +168,12 @@ class MirroredDatabase:
         # their own finally - and whichever renamed first left the other
         # writing into the live copy on the share.
         self._copying = threading.Lock()
+        # What the user has to be told, for a window to collect and show.
+        # Everything here used to be a log line only, in a program started
+        # from a desktop icon: nobody reads those, and one of them means
+        # every change from now on will be lost.
+        self._to_tell: list[tuple[str, str]] = []
+        self._telling = threading.Lock()
         self._temporaries = itertools.count()
 
     # ---- opening -------------------------------------------------------
@@ -188,6 +195,13 @@ class MirroredDatabase:
             # silently either way - the loser of that choice is somebody's
             # afternoon.
             kept = self._set_aside()
+            self._tell(
+                "note",
+                f"The database in {self.home_path.parent} was ahead of this "
+                f"machine's copy - another machine wrote it, or it was put "
+                f"back by hand - so it is the one now open. What this machine "
+                f"held has been kept at {kept}.",
+            )
             operations_log.problem(
                 "database-copy-is-ahead",
                 home=self.home_path,
@@ -209,6 +223,13 @@ class MirroredDatabase:
             # build after a rollback, and a backup restored by hand - and
             # all three are afternoons.
             kept = self._set_aside()
+            self._tell(
+                "note",
+                f"The database in {self.home_path.parent} had been changed by "
+                f"something other than this machine's copy of it, so that one "
+                f"is the one now open. What this machine held has been kept "
+                f"at {kept}.",
+            )
             operations_log.problem(
                 "database-on-share-was-written-by-something-else",
                 home=self.home_path,
@@ -389,6 +410,17 @@ class MirroredDatabase:
             f"{beside.name}.tmp-{os.getpid()}-{next(self._temporaries)}"
         )
 
+    def _tell(self, urgency: str, sentence: str) -> None:
+        """Queue something for the window to show. Any thread may call this."""
+        with self._telling:
+            self._to_tell.append((urgency, sentence))
+
+    def things_to_tell(self) -> list[tuple[str, str]]:
+        """Take what has been queued, in order. ``stop`` means interrupt."""
+        with self._telling:
+            waiting, self._to_tell = self._to_tell, []
+        return waiting
+
     def keep_young(self) -> None:
         """Move the working file's timestamps forward, so nothing sweeps it.
 
@@ -420,6 +452,15 @@ class MirroredDatabase:
                     "database-working-copy-vanished",
                     working=self.working_path,
                     home=self.home_path,
+                )
+                self._tell(
+                    "stop",
+                    f"The database this window is working in has gone from "
+                    f"{self.working_path}. The window still has it open, so "
+                    f"what is on screen is right, but nothing more can be "
+                    f"copied to {self.home_path} and anything done from here "
+                    f"on will be lost when the window closes. Save nothing "
+                    f"further and tell whoever runs the beamline.",
                 )
             return False
         self._said_it_vanished = False
@@ -489,11 +530,20 @@ class MirroredDatabase:
             operations_log.problem(
                 "database-copy-failed", home=self.home_path, reason=str(error)
             )
+            if not self._copy_is_failing:
+                self._copy_is_failing = True
+                self._tell(
+                    "note",
+                    f"The copy in {self.home_path.parent} is not being kept up "
+                    f"to date ({error}). Work carries on and nothing is lost "
+                    f"while this window stays open.",
+                )
             return False
         finally:
             here.unlink(missing_ok=True)
             there.unlink(missing_ok=True)
         self._copied_from = (stamp.st_mtime, stamp.st_size)
+        self._copy_is_failing = False
         return True
 
     @staticmethod

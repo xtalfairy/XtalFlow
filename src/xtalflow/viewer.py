@@ -282,6 +282,11 @@ class ViewerWindow(QMainWindow):
         self._keep_local_files_young = QTimer(self)
         self._keep_local_files_young.setInterval(60 * 60 * 1000)
         self._keep_local_files_young.timeout.connect(self._touch_local_files)
+        # The copying runs on its own thread and cannot touch a widget, so
+        # what it has to say is collected and the window comes and gets it.
+        self._mirror_has_something_to_say = QTimer(self)
+        self._mirror_has_something_to_say.setInterval(5000)
+        self._mirror_has_something_to_say.timeout.connect(self._say_what_the_mirror_said)
         self._handling_unexpected_error = False
         self._target_summary_available = True
         self._plate_map_available = True
@@ -4028,6 +4033,7 @@ class ViewerWindow(QMainWindow):
         # paid the full tenth of a second again at every step of the walk.
         self._closing = True
         self._keep_local_files_young.stop()
+        self._mirror_has_something_to_say.stop()
         self._root_password = None
         if self.review_store is not None:
             self.review_store.close()
@@ -4139,6 +4145,21 @@ class ViewerWindow(QMainWindow):
         if "error" in outcome:
             raise outcome["error"]
         return outcome["result"]
+
+    def _say_what_the_mirror_said(self) -> None:
+        """Show what the copying has queued up, on this thread.
+
+        All of it used to be a log line and nothing else, in a program
+        launched from a desktop icon. One of these means every change made
+        from now on will be lost, which is not a thing to leave in a file
+        nobody opens.
+        """
+        if self.database_mirror is None:
+            return
+        for urgency, sentence in self.database_mirror.things_to_tell():
+            self.status_message_label.show_message(sentence)
+            if urgency == "stop":
+                QMessageBox.warning(self, "The database has gone", sentence)
 
     def _touch_local_files(self) -> None:
         """Both files this window keeps on local disk, so neither is swept."""
@@ -4478,6 +4499,11 @@ def main(argv: list[str] | None = None) -> int:
         mirror.start()
     if lock is not None or mirror is not None:
         window._keep_local_files_young.start()
+    if mirror is not None:
+        # Before the first tick, because open() may already have had to set
+        # this machine's copy aside, and that is the moment to say so.
+        window._say_what_the_mirror_said()
+        window._mirror_has_something_to_say.start()
     # PyQt5 aborts the application on an unhandled slot exception unless a
     # custom hook is installed.
     sys.excepthook = window.handle_unexpected_error

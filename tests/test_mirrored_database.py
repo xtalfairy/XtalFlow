@@ -737,3 +737,98 @@ def test_the_score_file_is_looked_for_on_the_share(tmp_path: Path) -> None:
 
     assert where.parent == mirror.home_path.parent, where
     assert where.parent != mirror.working_path.parent
+
+
+def test_the_window_is_told_when_the_database_under_it_has_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A log line is not telling anybody: this is launched from an icon.
+
+    And this particular line means every change made from here on will be
+    lost when the window closes, which is worth a dialog in the way that
+    almost nothing else is.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    mirror.open()
+    mirror.snapshot()
+    mirror.working_path.unlink()
+
+    assert not mirror.snapshot()
+
+    told = mirror.things_to_tell()
+    assert [urgency for urgency, _ in told] == ["stop"], told
+    assert str(mirror.working_path) in told[0][1]
+    assert mirror.things_to_tell() == [], "said twice"
+
+
+def test_a_share_that_will_not_take_the_copy_is_mentioned_once(
+    tmp_path: Path,
+) -> None:
+    """Every ten seconds, for as long as a stall lasts, would be nagging.
+
+    And it is the mild one: the working file is the real one and nothing is
+    lost while the window stays open.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    _database(working, "work")
+    mirror.home_path.parent.chmod(0o500)
+    try:
+        for _ in range(3):
+            Path(working).touch()
+            assert not mirror.snapshot()
+    finally:
+        mirror.home_path.parent.chmod(0o700)
+
+    told = mirror.things_to_tell()
+    assert len(told) == 1, told
+    assert told[0][0] == "note"
+
+
+def test_the_startup_message_reaches_the_window_and_not_only_the_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end, because queueing a sentence nobody collects is the same
+    as the log line it replaced.
+
+    The share holding a database this machine did not put there is decided
+    in open(), before there is a window, so the window has to come and get
+    it rather than wait for the first tick.
+    """
+    from xtalflow.ui.review_widgets import StatusMessageLabel
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    _database(share, "first")
+    first = MirroredDatabase(share)
+    _database(first.open(), "what this machine held")
+    assert first.snapshot(verify=True)
+    first.close(wait_seconds=1.0)
+    _database(share, "written by something else")
+
+    shown: list[str] = []
+    monkeypatch.setattr(
+        StatusMessageLabel,
+        "show_message",
+        lambda self, message: shown.append(message),
+    )
+
+    assert main(
+        [
+            "--root",
+            str(tmp_path),
+            "--allow-local-image-root",
+            "--plate",
+            "1070",
+            "--plate-format",
+            SWISSCI_MIDI_3_LENS.id,
+            "--review-db",
+            str(share),
+        ]
+    ) == 2
+
+    about_the_database = [
+        message for message in shown if "had been changed by something other" in message
+    ]
+    assert about_the_database, shown

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from xtalflow.infrastructure import local_storage
@@ -147,3 +148,26 @@ def test_the_lock_is_not_kept_where_a_logout_can_take_it(tmp_path: Path) -> None
     assert "/dev/shm" not in local_storage.BASES
     lock = SingleInstanceLock(tmp_path / "reviews.sqlite3")
     assert Path("/dev/shm") not in lock.lock_path.parents
+
+
+def test_a_lock_held_for_a_month_is_kept_too_young_to_sweep(
+    tmp_path: Path,
+) -> None:
+    """The note is written once at startup and never again.
+
+    So a window open for a month holds a lock file a month old, and what
+    clears /var/tmp of what nobody has touched for thirty days runs here
+    every day. A lock file taken away under the window holding it is the
+    one failure this design cannot detect.
+    """
+    lock = SingleInstanceLock(tmp_path / "reviews.sqlite3")
+    assert lock.acquire() is None
+    try:
+        a_month_ago = time.time() - 31 * 24 * 60 * 60
+        os.utime(lock.lock_path, (a_month_ago, a_month_ago))
+
+        lock.keep_young()
+
+        assert lock.lock_path.stat().st_mtime > a_month_ago + 24 * 60 * 60
+    finally:
+        lock.release()

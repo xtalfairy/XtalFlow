@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -301,3 +303,56 @@ def test_a_copy_another_machine_wrote_is_called_out_at_startup(
 
     assert any("database-copy-from-another-machine" in line for line in said), said
     assert any("anode6" in line for line in said), said
+
+
+def test_a_database_left_open_and_idle_is_kept_too_young_to_sweep(
+    tmp_path: Path,
+) -> None:
+    """systemd-tmpfiles clears /var/tmp at thirty days, and runs here daily.
+
+    A database in use is written constantly and is never a candidate. One
+    belonging to a window left open and idle for a month would be, and
+    losing it under a running program is the expensive way to lose it.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    working = mirror.open()
+    a_month_ago = time.time() - 31 * 24 * 60 * 60
+    os.utime(working, (a_month_ago, a_month_ago))
+
+    mirror.keep_young()
+
+    assert working.stat().st_mtime > a_month_ago + 24 * 60 * 60
+
+
+def test_a_working_copy_that_vanished_is_said_and_not_shrugged_at(
+    tmp_path: Path,
+) -> None:
+    """Whatever took it - a sweep, a disk that filled, somebody tidying up.
+
+    Everything written from here on reaches no copy. Reporting no change is
+    what that looked like before: the copying stopped and nothing said so.
+    """
+    mirror = _mirror(tmp_path)
+    _database(mirror.home_path, "first")
+    mirror.open()
+    mirror.snapshot()
+    mirror.working_path.unlink()
+
+    said: list[str] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            said.append(record.getMessage())
+
+    logger = logging.getLogger("xtalflow.operations")
+    handler = Collect()
+    logger.addHandler(handler)
+    try:
+        assert not mirror.snapshot()
+        assert not mirror.snapshot()
+    finally:
+        logger.removeHandler(handler)
+
+    vanished = [line for line in said if "database-working-copy-vanished" in line]
+    assert len(vanished) == 1, said

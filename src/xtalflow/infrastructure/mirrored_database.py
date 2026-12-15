@@ -142,6 +142,7 @@ class MirroredDatabase:
         )
         self._serial = 0
         self._copied_from: tuple[float, int] | None = None
+        self._said_it_vanished = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -257,12 +258,40 @@ class MirroredDatabase:
     def _temporary(self, beside: Path) -> Path:
         return beside.with_name(f"{beside.name}.tmp-{os.getpid()}")
 
+    def keep_young(self) -> None:
+        """Move the working file's timestamps forward, so nothing sweeps it.
+
+        systemd-tmpfiles clears /var/tmp of what has not been touched for
+        thirty days, and it runs here daily. A database in use is written
+        constantly and is never a candidate; one belonging to a window left
+        open and idle for a month would be, and losing it under a running
+        program is the expensive way. Reading the file does not help -
+        relatime moves the access time at most once a day and the sweep
+        wants all three timestamps fresh.
+        """
+        try:
+            os.utime(self.working_path)
+        except OSError:
+            pass
+
     def changed(self) -> bool:
         """Whether the working file has moved on since the last copy."""
         try:
             stamp = self.working_path.stat()
         except OSError:
+            # Not "nothing to do". The database the program has open is
+            # gone from its name - swept, cleared out, a disk that filled -
+            # and everything written to it from here on reaches no copy.
+            # Said once, because this is asked every ten seconds.
+            if not self._said_it_vanished:
+                self._said_it_vanished = True
+                operations_log.problem(
+                    "database-working-copy-vanished",
+                    working=self.working_path,
+                    home=self.home_path,
+                )
             return False
+        self._said_it_vanished = False
         return self._copied_from != (stamp.st_mtime, stamp.st_size)
 
     def snapshot(self, *, verify: bool = False) -> bool:

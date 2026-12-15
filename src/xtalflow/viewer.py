@@ -277,6 +277,11 @@ class ViewerWindow(QMainWindow):
         self.single_instance: SingleInstanceLock | None = None
         # The share's copy of the database, kept up to date while this runs.
         self.database_mirror: MirroredDatabase | None = None
+        # Hourly, so that what clears /var/tmp of month-old files never sees
+        # the database this window has open, or the lock it holds, as old.
+        self._keep_local_files_young = QTimer(self)
+        self._keep_local_files_young.setInterval(60 * 60 * 1000)
+        self._keep_local_files_young.timeout.connect(self._touch_local_files)
         self._handling_unexpected_error = False
         self._target_summary_available = True
         self._plate_map_available = True
@@ -4022,6 +4027,7 @@ class ViewerWindow(QMainWindow):
         # started a worker, had its answers thrown away 200 ms later, and
         # paid the full tenth of a second again at every step of the walk.
         self._closing = True
+        self._keep_local_files_young.stop()
         self._root_password = None
         if self.review_store is not None:
             self.review_store.close()
@@ -4133,6 +4139,13 @@ class ViewerWindow(QMainWindow):
         if "error" in outcome:
             raise outcome["error"]
         return outcome["result"]
+
+    def _touch_local_files(self) -> None:
+        """Both files this window keeps on local disk, so neither is swept."""
+        if self.single_instance is not None:
+            self.single_instance.keep_young()
+        if self.database_mirror is not None:
+            self.database_mirror.keep_young()
 
     def handle_unexpected_error(self, error_type, error, error_traceback) -> None:
         """Report an exception raised in a Qt slot instead of letting PyQt abort."""
@@ -4463,6 +4476,8 @@ def main(argv: list[str] | None = None) -> int:
     window.database_mirror = mirror
     if mirror is not None:
         mirror.start()
+    if lock is not None or mirror is not None:
+        window._keep_local_files_young.start()
     # PyQt5 aborts the application on an unhandled slot exception unless a
     # custom hook is installed.
     sys.excepthook = window.handle_unexpected_error

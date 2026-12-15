@@ -129,6 +129,21 @@ class SingleInstanceLock:
         host, pid, since = (parts + ["", "", ""])[:3]
         return AlreadyOpen(self.lock_path, host, pid, since)
 
+    def keep_young(self) -> None:
+        """Move this file's timestamps forward, so nothing sweeps it.
+
+        The note is written once at startup and never again, so a window
+        open for a month has a lock file a month old - and what clears
+        /var/tmp of what nobody has touched for thirty days runs here every
+        day. A lock file taken away under the window that holds it is the
+        one failure this cannot detect.
+        """
+        if self._handle is not None:
+            try:
+                os.utime(self._handle)
+            except OSError:
+                pass
+
     def release(self) -> None:
         """Give the lock up. The kernel does this too, if we never get here."""
         if self._handle is not None:

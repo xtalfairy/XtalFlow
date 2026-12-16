@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import getpass
 import logging
+import os
+import socket
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -351,3 +354,176 @@ def test_the_log_is_not_on_the_home_share(tmp_path: Path, monkeypatch) -> None:
 
     assert (tmp_path / "local") in where.parents
     assert (tmp_path / "home") not in where.parents
+
+
+@pytest.fixture
+def home_elsewhere(tmp_path: Path, monkeypatch):
+    """A home that is not where the log is written, as at BL-5C."""
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path / "home"))
+    return tmp_path / "home" / ".local" / "state" / "XtalFlow" / "logs"
+
+
+def _copies(directory: Path) -> list[Path]:
+    return sorted(directory.glob("xtalflow-*.log"))
+
+
+def test_the_copy_on_the_home_holds_this_session(
+    tmp_path: Path, home_elsewhere: Path
+) -> None:
+    """/var/tmp is swept at thirty days; a beamtime is asked about later.
+
+    The log stays on local disk, because that is the only place it can be
+    written when the share it has to describe is the thing that stalled.
+    This is the second place to read it, written at the end of the run.
+    """
+    operations_log.configure(tmp_path)
+    operations_log.event("share", key="echo650", mounted=False)
+
+    target = operations_log.keep_a_copy()
+
+    assert target is not None
+    assert target.parent == home_elsewhere
+    text = target.read_text(encoding="utf-8")
+    assert "share key=echo650 mounted=False" in text
+    # The reader of a copy is owed the original's path and the fact that the
+    # copy is complete; a process that exits mid-write leaves no other sign.
+    assert str(tmp_path / "xtalflow.log") in text
+    assert text.rstrip().endswith(f"--- end of copy pid={os.getpid()} ---")
+
+
+def test_a_swept_local_log_cannot_empty_the_copy(
+    tmp_path: Path, home_elsewhere: Path, monkeypatch
+) -> None:
+    """The loss this would have caused had it replaced one fixed name.
+
+    /var/tmp is swept and the local log starts again empty. A copy that
+    overwrote would put that empty file over the months it is there to
+    keep - the copy would destroy exactly what it was added to save.
+    """
+    operations_log.configure(tmp_path)
+    operations_log.event("first-run", well="A1")
+    operations_log.keep_a_copy()
+
+    # The sweep: the local log and everything in it, gone.
+    for handler in tuple(logging.getLogger(operations_log.LOGGER_NAME).handlers):
+        logging.getLogger(operations_log.LOGGER_NAME).removeHandler(handler)
+        handler.close()
+    (tmp_path / "xtalflow.log").unlink()
+    monkeypatch.setattr(operations_log, "_configured", False)
+    operations_log.configure(tmp_path)
+    operations_log.event("second-run", well="B2")
+    operations_log.keep_a_copy()
+
+    assert len(_copies(home_elsewhere)) == 1
+    kept = _copies(home_elsewhere)[0].read_text(encoding="utf-8")
+    assert "first-run well=A1" in kept
+    assert "second-run well=B2" in kept
+
+
+def test_the_copy_is_named_after_the_machine_that_wrote_it(
+    tmp_path: Path, home_elsewhere: Path
+) -> None:
+    """One account on two machines has two local logs and one home.
+
+    Under a single shared name the two would take turns overwriting each
+    other, and appending to one name from two NFS clients is not safe
+    either. The host is in the filename, not only on every line.
+    """
+    operations_log.configure(tmp_path)
+    operations_log.event("startup")
+
+    target = operations_log.keep_a_copy()
+
+    assert target is not None
+    assert socket.gethostname() in target.name
+
+
+def test_only_this_run_is_copied_not_the_whole_file(
+    tmp_path: Path, home_elsewhere: Path, monkeypatch
+) -> None:
+    """Otherwise every exit appends the file again and the home grows square."""
+    (tmp_path / "xtalflow.log").write_text(
+        "an older run that was already copied\n", encoding="utf-8"
+    )
+    operations_log.configure(tmp_path)
+    operations_log.event("this-run", well="C3")
+
+    target = operations_log.keep_a_copy()
+
+    assert target is not None
+    text = target.read_text(encoding="utf-8")
+    assert "this-run well=C3" in text
+    assert "an older run" not in text
+
+
+def test_nothing_is_copied_when_the_log_is_already_on_the_home(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A site that named the directory outright already has it there.
+
+    Copying a file onto itself is the one way this could lose the lot.
+    """
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    where = operations_log.configure()
+    assert where == tmp_path / "XtalFlow" / "logs"
+    operations_log.event("startup")
+
+    assert operations_log.keep_a_copy() is None
+    assert _copies(where) == []
+
+
+def test_the_copy_does_not_wait_for_a_stalled_home(
+    tmp_path: Path, home_elsewhere: Path, monkeypatch
+) -> None:
+    """The home is the share, and a stalled share does not fail.
+
+    Measured on anode7: a write to a share stalled for real neither raises
+    nor returns. This runs after the window is gone, but it runs before the
+    process exits, and an exit that never happens is a window that is still
+    in the task list with nothing on the screen.
+    """
+    started = threading.Event()
+
+    def never_finishes(target: Path, payload: bytes) -> bool:
+        started.set()
+        threading.Event().wait(30.0)
+        return True
+
+    monkeypatch.setattr(operations_log, "_append", never_finishes)
+    operations_log.configure(tmp_path)
+    operations_log.event("startup")
+
+    began = time.monotonic()
+    target = operations_log.keep_a_copy(within=0.2)
+    elapsed = time.monotonic() - began
+
+    assert started.wait(1.0)
+    assert target is None
+    assert elapsed < 2.0, f"waited {elapsed:.1f}s on a stalled home"
+    # Said on the local log, which is the one that is certainly writable.
+    assert any("home-copy-not-finished" in line for line in _lines(tmp_path))
+
+
+def test_every_way_out_of_main_leaves_the_copy(
+    tmp_path: Path, home_elsewhere: Path, monkeypatch
+) -> None:
+    """Which is why it is in main() and not in closeEvent.
+
+    A run that never opened a window is the run most worth reading
+    afterwards: a refused database, a second window, a bad argument. Had the
+    copy hung off the window closing, those would be the ones it missed.
+    """
+    from xtalflow import viewer
+
+    monkeypatch.setattr(operations_log, "_configured", False)
+    monkeypatch.setattr(
+        operations_log, "default_log_directory", lambda: tmp_path / "local"
+    )
+
+    # --plate without --plate-format: out of main() before any window shows.
+    assert viewer.main(["--plate", "1234"]) == 2
+
+    copies = _copies(home_elsewhere)
+    assert len(copies) == 1
+    assert "startup version=" in copies[0].read_text(encoding="utf-8")

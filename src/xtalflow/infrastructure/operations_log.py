@@ -16,6 +16,12 @@ dropping. An unmounted mountpoint also accepts writes, so a log written
 under one would vanish when the share came back - which is the same trap
 the held-worksheet folder is there to avoid.
 
+Local disk is also swept: /var/tmp goes at thirty days and a question about
+a beamtime is often asked later than that. So the run's lines are also
+appended to the home at the end of the run, where they are not what the
+program depends on and cannot be what stops it starting. See keep_a_copy
+for the three ways a careless copy would have lost more than it kept.
+
 It never raises. A program that falls over because it could not write a
 log line is worse than one with no log. Every write is guarded, and a
 logger that cannot open its file degrades to doing nothing rather than to
@@ -41,6 +47,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from xtalflow.infrastructure.deadline import call_within
 from xtalflow.infrastructure.local_storage import local_folder
 
 LOGGER_NAME = "xtalflow.operations"
@@ -72,9 +79,12 @@ def default_log_directory() -> Path:
     outright has said where it wants this and the test suite uses it to stay
     out of the developer's own files.
     """
-    state = os.environ.get("XDG_STATE_HOME")
-    if state:
-        return Path(state).expanduser() / "XtalFlow" / "logs"
+    if os.environ.get("XDG_STATE_HOME"):
+        # The same answer as home_log_directory(), and deliberately the same
+        # call: keep_a_copy() does nothing when the log is already in the
+        # directory it would copy to, and that has to be true by
+        # construction, not by two branches happening to agree.
+        return home_log_directory()
     return local_folder() / "logs"
 
 
@@ -135,6 +145,10 @@ _FORMAT = (
 _configured = False
 _lock = threading.Lock()
 
+# Where in the file this session's own lines begin, so that the copy kept on
+# the home is this run and not the whole file again at every exit.
+_session_begins_at = 0
+
 
 def configure(directory: Path | None = None) -> Path | None:
     """Start writing the log, and say where, or None if it cannot be.
@@ -150,6 +164,7 @@ def configure(directory: Path | None = None) -> Path | None:
         for candidate in _candidates(directory):
             handler = _handler_at(candidate)
             if handler is not None:
+                _note_where_this_session_begins(handler)
                 logger = logging.getLogger(LOGGER_NAME)
                 logger.setLevel(logging.INFO)
                 logger.propagate = False
@@ -220,6 +235,123 @@ def log_files() -> tuple[Path, ...]:
         for index in range(1, BACKUP_COUNT + 1)
     ]
     return tuple(item for item in found if item.exists())
+
+
+def _note_where_this_session_begins(handler: logging.Handler) -> None:
+    """How long the local log already was when this run opened it."""
+    global _session_begins_at
+    try:
+        _session_begins_at = os.path.getsize(getattr(handler, "baseFilename", ""))
+    except OSError:
+        _session_begins_at = 0
+
+
+def home_log_directory() -> Path:
+    """Where an operator looks for this: ``~/.local/state/XtalFlow/logs``.
+
+    Asks the filesystem nothing - ``Path.home()`` reads the environment -
+    so naming it is safe even when the home is a share that has stalled.
+    """
+    state = os.environ.get("XDG_STATE_HOME")
+    root = Path(state).expanduser() if state else Path.home() / ".local" / "state"
+    return root / "XtalFlow" / "logs"
+
+
+def keep_a_copy(within: float = 5.0) -> Path | None:
+    """Append this run's lines to the home, and say where, or None.
+
+    The log itself stays on local disk, for the reason at the top of this
+    file: a log behind the share cannot record the share stalling. But
+    /var/tmp is swept at thirty days and a question about a beamtime is
+    often asked later than that, so at the end of a run this puts the run's
+    lines where the log used to be and where support tells people to look.
+
+    Three things about it are the whole design, and each is a loss that a
+    simpler copy would have caused.
+
+    It appends and never replaces. After /var/tmp is swept the local log
+    starts again empty; a copy that replaced one fixed name would put that
+    empty file over months of history - the copy would be the thing that
+    destroyed what it is here to keep.
+
+    The file is named after this host and this day. One account on two
+    machines has two local logs, and under one shared name the two would
+    take turns overwriting each other, which is the same loss by another
+    road. Appending to one name from two NFS clients is not safe either.
+
+    It is bounded and may do nothing. The home at BL-5C is the share, and a
+    stalled share does not fail: after ``within`` seconds the wait is given
+    up and the abandoned writer is left to finish or not. Nothing is lost by
+    that - the lines are still in the local log, which is the copy of record.
+    This adds a second place to read them; it does not move them.
+    """
+    source = _current_path()
+    if source is None:
+        return None
+    try:
+        destination = home_log_directory()
+    except (OSError, RuntimeError):  # pragma: no cover - no home to name
+        return None
+    if destination == source.parent:
+        # Already there: a site named this directory in XDG_STATE_HOME and
+        # configure() opened the log in it. Copying a file onto itself is
+        # the one way this could lose the lot.
+        return None
+    payload = _this_session(source)
+    if not payload:
+        return None
+    target = destination / (
+        f"xtalflow-{socket.gethostname()}-{datetime.now().strftime('%Y-%m-%d')}.log"
+    )
+    answered, _ = call_within(within, lambda: _append(target, payload), False)
+    if not answered:
+        # Not a problem() while the handler may be what is stalled: said on
+        # the local log, which is the one that is certainly writable.
+        event("home-copy-not-finished", target=target, waited=within)
+        return None
+    event("home-copy", target=target, bytes=len(payload))
+    return target
+
+
+def _this_session(source: Path) -> bytes:
+    """The local log from where this run started writing to its end.
+
+    Wrapped in the markers a reader of the copy needs: that this is a copy
+    and where the original is, and - by the end marker being there at all -
+    that it was not cut short. The process can exit while the writer is
+    still going, and then the copy ends mid-line with no other sign.
+    """
+    for handler in logging.getLogger(LOGGER_NAME).handlers:
+        try:
+            handler.flush()
+        except Exception:  # pragma: no cover - a flush must not stop the exit
+            pass
+    try:
+        with source.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            # Past the end means the local log rotated under us. The part
+            # that rotated away is gone from here; the rest is better than
+            # nothing and says so by starting at a line that is not ours.
+            handle.seek(_session_begins_at if _session_begins_at <= size else 0)
+            lines = handle.read()
+    except OSError:
+        return b""
+    if not lines:
+        return b""
+    pid = os.getpid()
+    opened = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S%z")
+    head = (
+        f"--- copy of {source} pid={pid} {_account()}@{socket.gethostname()}"
+        f" written {opened} ---\n"
+    )
+    return head.encode("utf-8") + lines + f"--- end of copy pid={pid} ---\n".encode()
+
+
+def _append(target: Path, payload: bytes) -> bool:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("ab") as handle:
+        handle.write(payload)
+    return True
 
 
 def event(name: str, /, **fields: Any) -> None:

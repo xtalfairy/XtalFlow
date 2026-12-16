@@ -4415,6 +4415,21 @@ def _say_on_screen(app: QApplication, message: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the program, then leave a copy of its log where it will be found.
+
+    The copy is here and not in closeEvent so that it runs for every way out
+    of this function - a refused database, a second window, a bad argument -
+    and not only for the window being closed, and so that it runs with the
+    window already off the screen. It writes to the home, which at BL-5C is
+    the share, and nobody should be looking at a window that is waiting on a
+    share. It is bounded; see keep_a_copy.
+    """
+    code = _run(argv)
+    operations_log.keep_a_copy()
+    return code
+
+
+def _run(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # Before anything that can fail: the first thing worth logging is a
     # startup that did not finish.

@@ -3,7 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import threading
 from pathlib import Path
+
+from xtalflow.infrastructure import operations_log
+from xtalflow.infrastructure.deadline import call_within
 
 
 @dataclass(frozen=True)
@@ -48,10 +52,39 @@ def default_preferences_path() -> Path:
 
 
 class JsonUserPreferencesStore:
-    def __init__(self, path: Path | None = None) -> None:
+    """Preferences, on a file that may be on a share that has stopped answering.
+
+    At BL-5C ~/.config is on the home share. A share that stalls does not
+    raise - the read simply never returns - and this is read in the window's
+    constructor, before the window exists and before anything can say so.
+    Measured on anode7 against a share stalled for real: the program hung
+    there until it was killed.
+
+    So every call here is bounded. A read that does not answer in time gives
+    the defaults, which is what a missing file already gave; a write that
+    does not answer in time is left to finish on its own thread while the
+    window carries on, and ``saving_is_slow`` says so once. Losing a panel
+    toggle is not losing work, and that is why a deadline is allowed here
+    and not where the database is decided.
+    """
+
+    def __init__(self, path: Path | None = None, *, patience: float = 2.0) -> None:
         self.path = path or default_preferences_path()
+        self.patience = patience
+        self.saving_is_slow = False
+        self._wanted: UserPreferences | None = None
+        self._writer: threading.Thread | None = None
+        self._turn = threading.Lock()
 
     def load(self) -> UserPreferences:
+        answered, preferences = call_within(
+            self.patience, self._load, UserPreferences()
+        )
+        if not answered:
+            operations_log.problem("preferences-unreadable", path=self.path)
+        return preferences
+
+    def _load(self) -> UserPreferences:
         if not self.path.is_file():
             return UserPreferences()
         try:
@@ -71,6 +104,40 @@ class JsonUserPreferencesStore:
             return UserPreferences()
 
     def save(self, preferences: UserPreferences) -> None:
+        """Write, waiting only so long. One writer, and the latest wins.
+
+        One thread rather than one per call: a stalled share would otherwise
+        collect a thread for every toggle, and two of them could land in
+        either order and put back what the user had just turned off.
+        """
+        with self._turn:
+            self._wanted = preferences
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(
+                    target=self._keep_writing, name="xtalflow-preferences", daemon=True
+                )
+                self._writer.start()
+            writer = self._writer
+        writer.join(timeout=self.patience)
+        if writer.is_alive() and not self.saving_is_slow:
+            self.saving_is_slow = True
+            operations_log.problem("preferences-not-saved", path=self.path)
+
+    def _keep_writing(self) -> None:
+        while True:
+            with self._turn:
+                wanted, self._wanted = self._wanted, None
+                if wanted is None:
+                    return
+            try:
+                self._write(wanted)
+            except OSError as error:
+                operations_log.problem(
+                    "preferences-not-saved", path=self.path, reason=str(error)
+                )
+                return
+
+    def _write(self, preferences: UserPreferences) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(

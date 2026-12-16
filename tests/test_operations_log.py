@@ -330,3 +330,24 @@ def test_diagnostics_say_how_big_the_window_is(tmp_path: Path) -> None:
 
     window.close()
     app.processEvents()
+
+
+def test_the_log_is_not_on_the_home_share(tmp_path: Path, monkeypatch) -> None:
+    """The one thing this module says about itself, now true of it.
+
+    "It is on local disk", says the docstring, because a log behind a share
+    that dropped cannot record the share dropping. It was under
+    ~/.local/state, which at BL-5C is the home share. A stalled hard mount
+    does not raise - the mkdir that opens this log never returns - and the
+    program hung in the first statement of main() with no window, no
+    message and no log to say why. Measured on anode7 against a share
+    stalled for real: forty seconds, nothing written anywhere.
+    """
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("XTALFLOW_LOCAL_DIR", str(tmp_path / "local"))
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path / "home"))
+
+    where = operations_log.default_log_directory()
+
+    assert (tmp_path / "local") in where.parents
+    assert (tmp_path / "home") not in where.parents

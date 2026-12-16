@@ -991,3 +991,75 @@ def test_the_note_records_the_database_that_was_actually_taken(
     third = _mirror(tmp_path)
     third.open()
     assert not list(third.working_path.parent.glob("*.superseded-*"))
+
+
+def test_a_working_copy_left_under_the_old_name_is_taken_over(tmp_path: Path) -> None:
+    """The afternoon that had not reached the share yet, after a rename.
+
+    The working file was named after the resolved home path and is now
+    named after the path as written. Without taking the old one over, the
+    first start after that change looks where nothing has ever written,
+    finds nothing, takes the copy from the share - and the real database,
+    with the work that had not been copied yet, is left in the same folder
+    under a name nobody looks for.
+    """
+    share = tmp_path / "share" / "reviews.sqlite3"
+    _database(share, "on the share")
+    mirror = _mirror(tmp_path)
+    mirror.folder.mkdir(parents=True, exist_ok=True)
+    older = mirror.folder / f"{'a' * 16}-reviews.sqlite3"
+    _database(older, "the afternoon nobody copied")
+    (mirror.folder / f"{older.name}.mirror").write_text(
+        MirrorState(7, _not_this_machine(), "", 0, "").as_json(), encoding="utf-8"
+    )
+
+    working = mirror.open()
+
+    assert _rows(working) == ["the afternoon nobody copied"]
+    assert not older.exists()
+    assert MirrorState.read(mirror.local_state_path).serial == 7
+
+
+def test_two_working_copies_of_one_name_are_not_guessed_between(
+    tmp_path: Path,
+) -> None:
+    """Two homes with one filename land in one folder. Guessing opens the
+    wrong afternoon, and the one not opened would be copied over."""
+    share = tmp_path / "share" / "reviews.sqlite3"
+    _database(share, "on the share")
+    mirror = _mirror(tmp_path)
+    mirror.folder.mkdir(parents=True, exist_ok=True)
+    for name in ("a" * 16, "b" * 16):
+        _database(mirror.folder / f"{name}-reviews.sqlite3", f"from {name}")
+
+    working = mirror.open()
+
+    assert _rows(working) == ["on the share"]
+    for name in ("a" * 16, "b" * 16):
+        assert (mirror.folder / f"{name}-reviews.sqlite3").exists()
+    assert any("more than one working copy" in said for _, said in mirror.things_to_tell())
+
+
+def test_nothing_asks_the_filesystem_about_the_home_path_to_name_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Naming the working copy must not be a call that can hang.
+
+    realpath() named it, and realpath() is a filesystem call. On a home
+    share that has stalled it neither raises nor returns, and this
+    constructor runs before the window, before the log, and before
+    anything that could say what is happening. Measured on anode7 against
+    a share stalled for real: the program sat here until it was killed.
+    """
+    import os.path
+
+    def refuse(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("realpath was asked about a path that can stall")
+
+    monkeypatch.setattr(os.path, "realpath", refuse)
+
+    mirror = MirroredDatabase(
+        tmp_path / "share" / "reviews.sqlite3", folder=tmp_path / "local"
+    )
+
+    assert mirror.working_path.name.endswith("-reviews.sqlite3")

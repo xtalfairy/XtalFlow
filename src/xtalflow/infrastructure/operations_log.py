@@ -41,6 +41,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from xtalflow.infrastructure.local_storage import local_folder
+
 LOGGER_NAME = "xtalflow.operations"
 
 # Enough to cover a beamtime of a few days and still be mailable when
@@ -57,9 +59,23 @@ FALLBACK_ROOT = Path("/var/tmp")
 
 
 def default_log_directory() -> Path:
+    """Local disk, beside the lock and the working copy.
+
+    This used to be ~/.local/state/XtalFlow/logs, which at BL-5C is on the
+    home share - the one place this file says the log must not be. A share
+    that stalls does not raise: the mkdir that opens the log simply never
+    returns. Measured on anode7 against a share stalled for real, the whole
+    program hung in the first statement of main() for as long as it was
+    left alone, with no window, no message, and no log to say why.
+
+    XDG_STATE_HOME is still honoured, because a site that names a directory
+    outright has said where it wants this and the test suite uses it to stay
+    out of the developer's own files.
+    """
     state = os.environ.get("XDG_STATE_HOME")
-    root = Path(state) if state else Path.home() / ".local" / "state"
-    return root / "XtalFlow" / "logs"
+    if state:
+        return Path(state).expanduser() / "XtalFlow" / "logs"
+    return local_folder() / "logs"
 
 
 class _Fields(logging.Filter):
@@ -152,10 +168,14 @@ def configure(directory: Path | None = None) -> Path | None:
 def _candidates(directory: Path | None) -> tuple[Path, ...]:
     if directory is not None:
         return (Path(directory),)
-    return (
-        default_log_directory(),
-        FALLBACK_ROOT / f"XtalFlow-logs-{_account()}",
-    )
+    # Guarded, because local_folder() raises when there is nowhere local to
+    # write at all, and a log that cannot be opened must not be the reason
+    # the program does not start.
+    try:
+        first: tuple[Path, ...] = (default_log_directory(),)
+    except OSError:
+        first = ()
+    return (*first, FALLBACK_ROOT / f"XtalFlow-logs-{_account()}")
 
 
 def _handler_at(directory: Path) -> logging.Handler | None:

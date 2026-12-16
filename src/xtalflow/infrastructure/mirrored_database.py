@@ -67,7 +67,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from xtalflow.infrastructure import operations_log
-from xtalflow.infrastructure.local_storage import local_folder
+from xtalflow.infrastructure.local_storage import database_identity, local_folder
 
 __all__ = ["MirroredDatabase", "MirrorState", "HomeCopyUnreadable"]
 
@@ -177,12 +177,13 @@ class MirroredDatabase:
         self.home_path = Path(home_path).expanduser()
         self.every_seconds = every_seconds
         # Named after the whole path and not the filename: two installs with
-        # two databases of the same name must not share a working file.
-        digest = hashlib.sha256(
-            os.path.realpath(self.home_path).encode("utf-8")
-        ).hexdigest()[:16]
+        # two databases of the same name must not share a working file. The
+        # name is lexical - see database_identity - because realpath() is a
+        # filesystem call and this constructor ran before anything that
+        # could report a share which had stopped answering.
+        self.identity = database_identity(self.home_path)
         self.folder = Path(folder) if folder is not None else local_folder()
-        self.working_path = self.folder / f"{digest}-{self.home_path.name}"
+        self.working_path = self.folder / f"{self.identity}-{self.home_path.name}"
         self.state_path = self.home_path.with_name(self.home_path.name + ".mirror")
         self.local_state_path = self.working_path.with_name(
             self.working_path.name + ".mirror"
@@ -212,6 +213,7 @@ class MirroredDatabase:
 
     def open(self) -> Path:
         """Decide which copy is the real one and return the path to open."""
+        self._adopt_a_working_copy_under_the_old_name()
         self._sweep_leftovers()
         here = MirrorState.read(self.local_state_path)
         # Normalised here, once. A silent share means no claim to be ahead,
@@ -464,6 +466,66 @@ class MirroredDatabase:
             home=self.home_path,
             working=self.working_path,
             reason=why,
+        )
+
+    def _adopt_a_working_copy_under_the_old_name(self) -> None:
+        """Take over the working copy this install left under its old name.
+
+        The working file was named after the resolved home path and is now
+        named after the path as written, because resolving it blocked the
+        program on a share that had stopped answering. Without this, the
+        first start after that change looks in a place nothing has ever
+        written, finds nothing, and takes the copy from the share - while
+        the real database, with whatever had not reached the share yet,
+        sits in the same folder under a name nobody looks for.
+
+        Local only: nothing here touches the share, so it runs even when
+        the share is the reason we are here. And only when there is exactly
+        one candidate - two databases of the same filename from two homes
+        land in one folder, and guessing between them opens the wrong
+        afternoon.
+        """
+        if self.working_path.exists():
+            return
+        try:
+            strays = [
+                entry
+                for entry in self.folder.glob(f"*-{self.home_path.name}")
+                if entry.name != self.working_path.name
+                and len(entry.name) == len(self.working_path.name)
+                and entry.is_file()
+            ]
+        except OSError:
+            return
+        if not strays:
+            return
+        if len(strays) > 1:
+            operations_log.problem(
+                "database-working-copy-ambiguous",
+                folder=self.folder,
+                found=len(strays),
+            )
+            self._tell(
+                "note",
+                f"There is more than one working copy of {self.home_path.name} "
+                f"in {self.folder} and nothing says which belongs to this "
+                "database, so none was taken. The copy on the share is being "
+                "opened instead; nothing has been deleted.",
+            )
+            return
+        stray = strays[0]
+        try:
+            stray.replace(self.working_path)
+            note = stray.with_name(stray.name + ".mirror")
+            if note.exists():
+                note.replace(self.local_state_path)
+        except OSError as error:
+            operations_log.problem(
+                "database-working-copy-not-adopted", was=stray, reason=str(error)
+            )
+            return
+        operations_log.event(
+            "database-working-copy-adopted", was=stray, now=self.working_path
         )
 
     def _sweep_leftovers(self) -> None:

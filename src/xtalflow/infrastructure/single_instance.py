@@ -37,14 +37,13 @@ the whole truth. Until then that hole is open and known.
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import os
 import socket
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from xtalflow.infrastructure.local_storage import local_folder
+from xtalflow.infrastructure.local_storage import database_identity, local_folder
 
 __all__ = ["AlreadyOpen", "SingleInstanceLock", "lock_folder"]
 
@@ -91,9 +90,10 @@ class SingleInstanceLock:
         # Named after the database and not after the application: a session
         # opened with --review-db on another file is a different database and
         # must not be refused because the usual one is open.
-        resolved = os.path.realpath(self.database_path)
-        digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
-        self.lock_path = lock_folder() / f"{digest}.lock"
+        # Lexical, not resolved: realpath() is a filesystem call, and on a
+        # stalled home share it never returns - which hung the program here,
+        # before the window and before anything that could say so.
+        self.lock_path = lock_folder() / f"{database_identity(self.database_path)}.lock"
         self._handle: int | None = None
 
     def acquire(self) -> AlreadyOpen | None:

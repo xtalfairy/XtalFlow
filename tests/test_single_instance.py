@@ -499,3 +499,25 @@ def test_a_real_window_closing_over_a_real_stalled_copy_keeps_the_lock(
         assert mirror.quiet(timeout=10.0)
         lock.release()
         window.deleteLater()
+
+
+def test_the_lock_is_named_without_asking_the_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same hang, one constructor earlier than the mirror's.
+
+    main() takes the lock before it opens the mirror, and naming the lock
+    called realpath() on the database path. On a stalled home share that
+    does not return, so the program never reached the handler that would
+    have said so.
+    """
+    import os.path
+
+    def refuse(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("realpath was asked about a path that can stall")
+
+    monkeypatch.setattr(os.path, "realpath", refuse)
+
+    lock = SingleInstanceLock(tmp_path / "share" / "reviews.sqlite3")
+
+    assert lock.lock_path.name.endswith(".lock")

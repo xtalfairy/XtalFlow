@@ -24,12 +24,13 @@ another's files.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import tempfile
 from pathlib import Path
 
-__all__ = ["local_folder"]
+__all__ = ["database_identity", "local_folder"]
 
 # /var/tmp before /tmp: systemd sweeps /tmp at 10 days and /var/tmp at 30, by
 # age, and a beamline can be quiet for a fortnight. Neither sweep loses
@@ -94,3 +95,29 @@ def local_folder() -> Path:
         if _is_ours(folder) and os.access(folder, os.W_OK):
             return folder
     raise OSError("no folder on local storage this account can write to")
+
+
+def database_identity(path: Path | str) -> str:
+    """Name a database by its path, asking the filesystem nothing.
+
+    os.path.realpath() was here, in two places - the single-instance lock
+    and the mirror - and it is a filesystem call. On a home share that has
+    stalled it does not raise and does not return: measured on anode7, the
+    program sat in the constructor for as long as it was left, before any
+    window and before any handler that could say so.
+
+    A deadline on realpath cannot be made safe, which is the real reason
+    this is lexical. A share that answers would hash the resolved path and
+    a silent one the text, so one database would have two lock files, two
+    working copies and two notes, with nothing to say they are the same
+    database - two afternoons that never meet.
+
+    The cost is real and is accepted: two paths to one file through
+    different symlinks now read as two databases, so the lock no longer
+    joins them and two windows could open one file. Nothing cheap fixes
+    that - stat() blocks on a stalled share exactly as realpath() does - and
+    at BL-5C both the icon and the default give the same path. A program
+    that will not start at all is the worse trade.
+    """
+    text = os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]

@@ -315,24 +315,187 @@ def test_the_window_does_not_let_the_lock_go_with_a_copy_still_running(
     connection.commit()
     connection.close()
 
+    # Kept, so that the copying this test really starts can be stopped at
+    # the end of it: the stub never sets the stop event, and a thread still
+    # copying into a folder pytest is about to delete is a different test's
+    # failure.
+    made: list[MirroredDatabase] = []
+    born, shut = MirroredDatabase.__init__, MirroredDatabase.close
+
+    def remember(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        born(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(MirroredDatabase, "__init__", remember)
     monkeypatch.setattr(MirroredDatabase, "close", lambda self, **_: False)
     let_go: list[bool] = []
     monkeypatch.setattr(
         SingleInstanceLock, "release", lambda self: let_go.append(True)
     )
 
-    assert main(
-        [
-            "--root",
-            str(tmp_path),
-            "--allow-local-image-root",
-            "--plate",
-            "1070",
-            "--plate-format",
-            SWISSCI_MIDI_3_LENS.id,
-            "--review-db",
-            str(share),
-        ]
-    ) == 2
+    try:
+        assert main(
+            [
+                "--root",
+                str(tmp_path),
+                "--allow-local-image-root",
+                "--plate",
+                "1070",
+                "--plate-format",
+                SWISSCI_MIDI_3_LENS.id,
+                "--review-db",
+                str(share),
+            ]
+        ) == 2
 
-    assert let_go == [], "the lock was let go while a copy was still running"
+        assert let_go == [], "the lock was let go while a copy was still running"
+    finally:
+        for mirror in made:
+            shut(mirror, wait_seconds=2.0)
+            assert mirror.quiet(timeout=10.0)
+
+
+def test_main_keeps_the_lock_when_the_store_refuses_with_a_copy_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window is not the only place the lock is let go.
+
+    When the review store refuses to open, main() has a mirror that was
+    opened and must be closed - and close() always starts the last copy,
+    whether or not the periodic thread was ever running. That copy can
+    stall on the share exactly as any other does, and main() was letting
+    the lock go without looking at what close() answered. A second window
+    then starts, takes the lock, and writes to the share while the first
+    process is still writing to it.
+    """
+    import threading
+
+    import xtalflow.viewer as viewer
+    from xtalflow.application.review_port import ReviewPersistenceError
+    from xtalflow.infrastructure.mirrored_database import MirroredDatabase
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    share.parent.mkdir(parents=True)
+    connection = sqlite3.connect(share)
+    connection.execute("create table t(a text)")
+    connection.commit()
+    connection.close()
+
+    made: list[MirroredDatabase] = []
+    born = MirroredDatabase.__init__
+
+    def remember(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        born(self, *args, **kwargs)
+        made.append(self)
+
+    stuck = threading.Event()
+    let_through = threading.Event()
+
+    def never_finishes(*args, **kwargs):  # type: ignore[no-untyped-def]
+        stuck.set()
+        let_through.wait(30)
+
+    def refuse(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise ReviewPersistenceError("the working copy could not be opened")
+
+    monkeypatch.setattr(MirroredDatabase, "__init__", remember)
+    monkeypatch.setattr(MirroredDatabase, "_write_out", staticmethod(never_finishes))
+    monkeypatch.setattr(viewer, "SQLiteReviewStore", refuse)
+    let_go: list[bool] = []
+    monkeypatch.setattr(
+        SingleInstanceLock, "release", lambda self: let_go.append(True)
+    )
+
+    try:
+        assert main(
+            [
+                "--root",
+                str(tmp_path),
+                "--allow-local-image-root",
+                "--review-db",
+                str(share),
+            ]
+        ) == 2
+        assert stuck.wait(5), "the last copy never started"
+        assert let_go == [], "the lock was let go while a copy was still running"
+    finally:
+        let_through.set()
+        for mirror in made:
+            mirror.quiet(timeout=10.0)
+
+
+def test_a_real_window_closing_over_a_real_stalled_copy_keeps_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole of it, with nothing about the copy pretended.
+
+    The two tests above meet at a boolean: one proves a stalled copy makes
+    close() answer False, the other proves closeEvent does not let the lock
+    go when it is told False. Neither puts a real copy in flight through a
+    real window, which is what a reader of their names assumes. This does,
+    and what it asks at the end is the question that matters: can a second
+    window take the database while the first is still writing to it.
+    """
+    import threading
+
+    from PyQt5.QtWidgets import QApplication
+
+    from xtalflow.infrastructure import RockMakerImageRepository
+    from xtalflow.infrastructure.mirrored_database import MirroredDatabase
+    from xtalflow.infrastructure.review_store import SQLiteReviewStore
+    from xtalflow.viewer import ViewerWindow
+
+    # A QWidget cannot be built before this exists; without it the
+    # interpreter aborts outright rather than raising.
+    application = QApplication.instance() or QApplication([])
+    assert application is not None
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    share.parent.mkdir(parents=True)
+    connection = sqlite3.connect(share)
+    connection.execute("create table t(a text)")
+    connection.commit()
+    connection.close()
+
+    mirror = MirroredDatabase(share, folder=tmp_path / "local", every_seconds=0.05)
+    working = mirror.open()
+    store = SQLiteReviewStore(working, home_path=share)
+
+    stuck = threading.Event()
+    let_through = threading.Event()
+
+    def never_finishes(*args, **kwargs):  # type: ignore[no-untyped-def]
+        stuck.set()
+        let_through.wait(30)
+
+    monkeypatch.setattr(MirroredDatabase, "_write_out", staticmethod(never_finishes))
+    # The real close(), and the real decision inside it - only the budget is
+    # shortened, because closeEvent asks for five seconds and a test that
+    # waits them out is five seconds of every suite run from here on.
+    shut = MirroredDatabase.close
+    monkeypatch.setattr(
+        MirroredDatabase, "close", lambda self, **_: shut(self, wait_seconds=0.2)
+    )
+
+    lock = SingleInstanceLock(share)
+    assert lock.acquire() is None
+
+    window = ViewerWindow(
+        RockMakerImageRepository(tmp_path / "images", require_network_mount=False),
+        store,
+    )
+    window.single_instance = lock
+    window.database_mirror = mirror
+    mirror.start()
+    try:
+        assert stuck.wait(5), "the copy never started"
+        window.close()
+        assert SingleInstanceLock(share).acquire() is not None, (
+            "a second window could take the database while the first was "
+            "still writing to the share"
+        )
+    finally:
+        let_through.set()
+        assert mirror.quiet(timeout=10.0)
+        lock.release()
+        window.deleteLater()

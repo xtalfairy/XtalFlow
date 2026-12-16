@@ -4499,9 +4499,13 @@ def main(argv: list[str] | None = None) -> int:
             "review-store-refused", path=database_path, reason=str(error)
         )
         print(f"xtalflow-viewer: {error}", file=sys.stderr)
-        if mirror is not None:
-            mirror.close(wait_seconds=1.0)
-        if lock is not None:
+        # The same rule as closeEvent, for the same reason: close() always
+        # starts the last copy, whether or not the periodic thread had been
+        # started, and that copy stalls on the share like any other. The
+        # lock says this process owns the database, and it does while a
+        # thread is still writing. The process ending lets it go.
+        copying_stopped = mirror is None or mirror.close(wait_seconds=1.0)
+        if lock is not None and copying_stopped:
             lock.release()
         return 2
     window = ViewerWindow(

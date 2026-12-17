@@ -69,7 +69,7 @@ from uuid import uuid4
 from xtalflow.infrastructure import operations_log
 from xtalflow.infrastructure.local_storage import database_identity, local_folder
 
-__all__ = ["MirroredDatabase", "MirrorState", "HomeCopyUnreadable"]
+__all__ = ["MirroredDatabase", "MirrorState", "ShareCopy", "HomeCopyUnreadable"]
 
 EVERY_SECONDS = 10.0
 
@@ -90,6 +90,43 @@ class HomeCopyUnreadable(RuntimeError):
     opening an empty database and copying that over the only other copy
     there is. A person has to look at it.
     """
+
+
+@dataclass(frozen=True)
+class ShareCopy:
+    """How the copy on the share stands, as far as this window knows.
+
+    Three remembered numbers and nothing else. Asking the share instead -
+    stat the file, read its note - is the one thing that cannot be done
+    here: the question is being asked because the share may have stalled,
+    and on a hard mount that call neither raises nor returns. The window
+    would hang in the act of reporting that something is wrong.
+    """
+
+    # When bytes last landed on the share, by this machine's clock, or None
+    # when this window has not managed one yet.
+    reached_the_share: float | None = None
+    # When the attempt that has not finished started. None when none is in
+    # flight, which is the ordinary state between ticks.
+    trying_since: float | None = None
+    # The last attempt came back with an error. A stall is not this: a
+    # stalled share does not fail, which is why trying_since exists.
+    failing: bool = False
+
+    def behind_for(self, now: float, patience: float) -> float | None:
+        """How long the share has been out of date, or None when it is not.
+
+        Patience because a copy in flight is the normal state for the
+        fraction of a second one takes; only one that is still in flight
+        long after it should have finished means the share has stopped
+        answering.
+        """
+        if self.failing:
+            return now - (self.reached_the_share or now)
+        if self.trying_since is None:
+            return None
+        waited = now - self.trying_since
+        return waited if waited >= patience else None
 
 
 @dataclass(frozen=True)
@@ -190,6 +227,11 @@ class MirroredDatabase:
         )
         self._serial = 0
         self._copied_from: tuple[float, int] | None = None
+        # Wall clock, not monotonic: these are shown to somebody who is
+        # deciding whether the copy on the share is worth opening on another
+        # machine, and that decision is made against the clock on the wall.
+        self._reached_the_share: float | None = None
+        self._trying_since: float | None = None
         self._said_it_vanished = False
         self._copy_is_failing = False
         self._last: threading.Thread | None = None
@@ -570,6 +612,22 @@ class MirroredDatabase:
         with self._telling:
             self._to_tell.append((urgency, sentence))
 
+    def share_copy(self) -> ShareCopy:
+        """How the copy on the share stands. Touches no file and no lock.
+
+        No lock deliberately. The thread that would be holding it is the one
+        stuck on the share, so a reader that waited for it would wait as
+        long as the stall - and this is called from the window, five seconds
+        at a time, to report that very stall. Three independent reads of
+        three attributes can disagree by one tick at the edges; a status
+        line one tick behind is the whole cost, and it is the right one.
+        """
+        return ShareCopy(
+            reached_the_share=self._reached_the_share,
+            trying_since=self._trying_since,
+            failing=self._copy_is_failing,
+        )
+
     def things_to_tell(self) -> list[tuple[str, str]]:
         """Take what has been queued, in order. ``stop`` means interrupt."""
         with self._telling:
@@ -657,6 +715,10 @@ class MirroredDatabase:
             return False
         here = self._temporary(self.working_path)
         there = self._temporary(self.home_path)
+        # Before the attempt and cleared in its finally, so that a thread
+        # which never comes back leaves this set - which is the only sign a
+        # stall gives. Nothing raises to be caught.
+        self._trying_since = time.time()
         try:
             source = sqlite3.connect(f"file:{self.working_path}?mode=ro", uri=True)
             try:
@@ -719,7 +781,9 @@ class MirroredDatabase:
         finally:
             here.unlink(missing_ok=True)
             there.unlink(missing_ok=True)
+            self._trying_since = None
         self._copied_from = (stamp.st_mtime, stamp.st_size)
+        self._reached_the_share = time.time()
         self._copy_is_failing = False
         return True
 

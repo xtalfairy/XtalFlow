@@ -288,6 +288,9 @@ class ViewerWindow(QMainWindow):
         self._mirror_has_something_to_say = QTimer(self)
         self._mirror_has_something_to_say.setInterval(5000)
         self._mirror_has_something_to_say.timeout.connect(self._say_what_the_mirror_said)
+        self._mirror_has_something_to_say.timeout.connect(
+            self._show_how_the_share_copy_stands
+        )
         self._handling_unexpected_error = False
         self._target_summary_available = True
         self._plate_map_available = True
@@ -1008,8 +1011,15 @@ class ViewerWindow(QMainWindow):
     def _build_status_bar(self) -> None:
         self.status_message_label = StatusMessageLabel()
         self.save_status_label = QLabel("Not loaded")
+        # Empty and hidden until the share has actually fallen behind. A
+        # label that is always there is a label nobody reads, and the
+        # ordinary state - a copy every ten seconds, each taking
+        # milliseconds - is not worth a word.
+        self.share_copy_status = QLabel("")
+        self.share_copy_status.hide()
         self.image_path_status = ImagePathStatusLabel()
         self.statusBar().addWidget(self.save_status_label)
+        self.statusBar().addWidget(self.share_copy_status)
         self.statusBar().addWidget(self.status_message_label)
         self.statusBar().addPermanentWidget(self.image_path_status, 1)
         self.statusBar().show()
@@ -4166,6 +4176,51 @@ class ViewerWindow(QMainWindow):
             if urgency == "stop":
                 QMessageBox.warning(self, "The database has gone", sentence)
 
+    def _show_how_the_share_copy_stands(self) -> None:
+        """Say on the screen when the share has fallen behind, and nothing else.
+
+        This is the one thing a stalled share does not announce itself. It
+        does not fail: the copy neither raises nor returns, so there is no
+        error to report and no message to show, and the window goes on
+        saying "Saved locally" - which is true, and is the whole of what it
+        knows how to say. A researcher works a morning on a machine whose
+        share stopped answering at nine, opens the plate on another machine
+        in the afternoon, and finds nine o'clock.
+
+        Nothing is wrong with the work. It is on this machine and all of it
+        is there. What is wrong is that only this window knows, so this
+        says it.
+        """
+        if self.database_mirror is None:
+            return
+        standing = self.database_mirror.share_copy()
+        # Twice the interval between copies: one tick may be in flight at
+        # any moment and that is not news, two in a row have not finished.
+        patience = self.database_mirror.every_seconds * 2
+        if standing.behind_for(time.time(), patience) is None:
+            self.share_copy_status.hide()
+            return
+        reached = standing.reached_the_share
+        where = (
+            f"the share has {_clock_time(reached)}"
+            if reached is not None
+            else "nothing has reached the share"
+        )
+        trouble = "failing" if standing.failing else "stalled"
+        self.share_copy_status.setText(
+            f"{theme.SYMBOL_ATTENTION} Share copy {trouble} - {where}"
+        )
+        self.share_copy_status.setStyleSheet(theme.status_style("attention"))
+        self.share_copy_status.setToolTip(
+            f"Your work is saved on this machine and none of it is lost.\n"
+            f"The copy in {self.database_mirror.home_path.parent} is not "
+            f"being kept up to date, so a window opened on another machine "
+            f"would see the older one.\n"
+            f"Carry on working here. The copying catches up on its own when "
+            f"the share answers again."
+        )
+        self.share_copy_status.show()
+
     def _touch_local_files(self) -> None:
         """Both files this window keeps on local disk, so neither is swept."""
         if self.single_instance is not None:
@@ -4246,6 +4301,17 @@ class ViewerWindow(QMainWindow):
 
     def _update_zoom_label(self, zoom: float) -> None:
         self.zoom_label.setText(f"{zoom * 100:.0f}%")
+
+def _clock_time(moment: float) -> str:
+    """The time on the wall, with the date when it is not today's.
+
+    A window left open overnight against a share that stopped answering at
+    teatime would otherwise show a time that reads as this morning.
+    """
+    when = datetime.fromtimestamp(moment)
+    same_day = when.date() == datetime.now().date()
+    return when.strftime("%H:%M" if same_day else "%m-%d %H:%M")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Review crystal images from RMServer")

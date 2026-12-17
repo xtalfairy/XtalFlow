@@ -18,6 +18,7 @@ from xtalflow.infrastructure.mirrored_database import (
     HomeCopyUnreadable,
     MirrorState,
     MirroredDatabase,
+    ShareCopy,
 )
 from xtalflow.viewer import main
 
@@ -1063,3 +1064,226 @@ def test_nothing_asks_the_filesystem_about_the_home_path_to_name_the_copy(
     )
 
     assert mirror.working_path.name.endswith("-reviews.sqlite3")
+
+
+# ---- saying so when the share has fallen behind -------------------------
+#
+# A stalled share is the one failure that announces nothing. It does not
+# refuse and it does not answer, so there is no error to report, and the
+# window goes on saying "Saved locally" - which is true and is the whole of
+# what it knows. These pin the only sign there is: an attempt that started
+# and has not come back.
+
+
+def test_a_copy_in_flight_for_a_moment_is_not_news() -> None:
+    """Every copy is in flight for the fraction of a second it takes."""
+    standing = ShareCopy(reached_the_share=100.0, trying_since=109.0)
+
+    assert standing.behind_for(now=110.0, patience=20.0) is None
+
+
+def test_a_copy_still_in_flight_long_after_it_should_have_finished_is_news() -> None:
+    standing = ShareCopy(reached_the_share=100.0, trying_since=110.0)
+
+    assert standing.behind_for(now=140.0, patience=20.0) == pytest.approx(30.0)
+
+
+def test_nothing_in_flight_is_the_ordinary_state_and_is_not_news() -> None:
+    """Between ticks there is no copy running and the share is current."""
+    standing = ShareCopy(reached_the_share=100.0, trying_since=None)
+
+    assert standing.behind_for(now=10_000.0, patience=20.0) is None
+
+
+def test_a_copy_that_came_back_with_an_error_is_news_without_waiting() -> None:
+    """A refusal is known at once; only a stall has to be waited out."""
+    standing = ShareCopy(reached_the_share=100.0, trying_since=None, failing=True)
+
+    assert standing.behind_for(now=101.0, patience=20.0) == pytest.approx(1.0)
+    # And when this window never managed one at all, it still speaks - the
+    # caller tests for None, so nought seconds behind is still behind.
+    never = ShareCopy(reached_the_share=None, trying_since=None, failing=True)
+    assert never.behind_for(now=101.0, patience=20.0) is not None
+
+
+def test_the_mirror_remembers_when_bytes_last_landed_on_the_share(
+    tmp_path: Path,
+) -> None:
+    share = tmp_path / "share" / "reviews.sqlite3"
+    _database(share, "one")
+    mirror = MirroredDatabase(share, folder=tmp_path / "local")
+    working = mirror.open()
+    _database(working, "two")
+
+    before = time.time()
+    assert mirror.snapshot()
+    standing = mirror.share_copy()
+
+    assert standing.trying_since is None
+    assert standing.reached_the_share is not None
+    assert standing.reached_the_share >= before
+    assert standing.behind_for(time.time(), patience=20.0) is None
+
+
+def test_a_stalled_copy_leaves_its_attempt_showing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The only sign there is. Nothing raises, so nothing else can be read.
+
+    Measured on anode7 against a share stalled for real: the copy neither
+    raised nor returned, and the window went on reporting a healthy save for
+    as long as it was left.
+    """
+    import threading
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    _database(share, "one")
+    mirror = MirroredDatabase(share, folder=tmp_path / "local", every_seconds=0.05)
+    working = mirror.open()
+    _database(working, "two")
+
+    stuck = threading.Event()
+    let_through = threading.Event()
+
+    def never_finishes(*args, **kwargs):  # type: ignore[no-untyped-def]
+        stuck.set()
+        let_through.wait(30)
+
+    monkeypatch.setattr(MirroredDatabase, "_write_out", staticmethod(never_finishes))
+    mirror.start()
+    try:
+        assert stuck.wait(5), "the copy never started"
+        standing = mirror.share_copy()
+        assert standing.trying_since is not None
+        assert standing.reached_the_share is None
+        # patience=0 because the question here is whether the attempt shows
+        # at all; how long to wait before saying so is the window's.
+        assert standing.behind_for(time.time(), patience=0.0) is not None
+    finally:
+        # Stop the ticker before letting the stall go, or quiet() waits on a
+        # loop that is still starting fresh copies every fifty milliseconds.
+        mirror.close(wait_seconds=0.05)
+        let_through.set()
+        assert mirror.quiet(timeout=10.0)
+
+
+def test_asking_how_the_share_copy_stands_does_not_wait_for_the_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Which is why share_copy() takes no lock.
+
+    The thread holding the copying lock is the one stuck on the share, so a
+    reader that waited for it would wait out the stall - in the window, on
+    the thread that paints, in the act of reporting that very stall.
+    """
+    import threading
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    _database(share, "one")
+    mirror = MirroredDatabase(share, folder=tmp_path / "local", every_seconds=0.05)
+    working = mirror.open()
+    _database(working, "two")
+
+    stuck = threading.Event()
+    let_through = threading.Event()
+
+    def never_finishes(*args, **kwargs):  # type: ignore[no-untyped-def]
+        stuck.set()
+        let_through.wait(30)
+
+    monkeypatch.setattr(MirroredDatabase, "_write_out", staticmethod(never_finishes))
+    mirror.start()
+    try:
+        assert stuck.wait(5), "the copy never started"
+        began = time.monotonic()
+        for _ in range(5):
+            mirror.share_copy()
+        elapsed = time.monotonic() - began
+        assert elapsed < 1.0, f"five reads took {elapsed:.1f}s behind the stall"
+    finally:
+        # Stop the ticker before letting the stall go, or quiet() waits on a
+        # loop that is still starting fresh copies every fifty milliseconds.
+        mirror.close(wait_seconds=0.05)
+        let_through.set()
+        assert mirror.quiet(timeout=10.0)
+
+
+def test_a_real_window_says_on_the_screen_that_the_share_has_fallen_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real window, the real label, a real copy stuck on the share.
+
+    A widget test is not a look at the window and a stub is not a stall, so
+    this builds the window, lets one copy really reach the share, really
+    jams the next one, and reads what the status bar actually says. The
+    scene it stands for: a morning's work on a machine whose share stopped
+    answering at nine, and nothing on the screen that says so.
+    """
+    import threading
+    from datetime import datetime
+
+    from PyQt5.QtWidgets import QApplication
+
+    from xtalflow.infrastructure import RockMakerImageRepository
+    from xtalflow.infrastructure.review_store import SQLiteReviewStore
+    from xtalflow.viewer import ViewerWindow
+
+    application = QApplication.instance() or QApplication([])
+    assert application is not None
+
+    share = tmp_path / "share" / "reviews.sqlite3"
+    _database(share, "one")
+    mirror = MirroredDatabase(share, folder=tmp_path / "local", every_seconds=0.05)
+    working = mirror.open()
+    store = SQLiteReviewStore(working, home_path=share)
+
+    # One copy that really lands, so there is a time to report afterwards.
+    _database(working, "two")
+    assert mirror.snapshot()
+    reached = mirror.share_copy().reached_the_share
+    assert reached is not None
+
+    window = ViewerWindow(
+        RockMakerImageRepository(tmp_path / "images", require_network_mount=False),
+        store,
+    )
+    window.database_mirror = mirror
+    try:
+        # Nothing wrong: the label stays out of the way. A line that is
+        # always there is a line nobody reads.
+        window._show_how_the_share_copy_stands()
+        assert window.share_copy_status.isHidden()
+
+        stuck = threading.Event()
+        let_through = threading.Event()
+
+        def never_finishes(*args, **kwargs):  # type: ignore[no-untyped-def]
+            stuck.set()
+            let_through.wait(30)
+
+        monkeypatch.setattr(
+            MirroredDatabase, "_write_out", staticmethod(never_finishes)
+        )
+        _database(working, "three")
+        mirror.start()
+        assert stuck.wait(5), "the copy never started"
+        # Stuck is not yet late. The window waits twice the copying interval
+        # before saying anything, because every copy is in flight for the
+        # moment it takes and that is not news - so wait that out, in the
+        # same terms the window uses, and then ask.
+        time.sleep(mirror.every_seconds * 2 + 0.05)
+        window._show_how_the_share_copy_stands()
+
+        assert not window.share_copy_status.isHidden()
+        said = window.share_copy_status.text()
+        assert "Share copy stalled" in said
+        assert datetime.fromtimestamp(reached).strftime("%H:%M") in said
+        # The explanation goes in the tooltip, where there is room for it:
+        # the line itself has to fit in a status bar beside three others.
+        assert "none of it is lost" in window.share_copy_status.toolTip()
+    finally:
+        let_through.set()
+        mirror.close(wait_seconds=0.05)
+        assert mirror.quiet(timeout=10.0)
+        store.close()
+        window.deleteLater()
